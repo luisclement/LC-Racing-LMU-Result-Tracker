@@ -1,0 +1,15 @@
+[package]
+name = "lmu-pb"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = "0.30"
+egui_extras = "0.30"
+notify = "7"
+quick-xml = "0.37"
+rfd = "0.15"
+
+[build-dependencies]
+image = "0.25"
+winresource = "0.1"
