@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 
 set "REPO_URL=https://github.com/luisclement/LC-Racing-LMU-Result-Tracker.git"
-set "COMMIT_MSG=v4.7: Add Qualy start fuel and Race start/end fuel to table and CSV"
+set "COMMIT_MSG=v5.0.1: LCRacing LMU Result Tracker, new window, icon and setup program"
 
 if not exist ".git" (
     echo Initializing Git repository...

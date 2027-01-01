@@ -1,34 +1,20 @@
-use std::env;
-use std::fs;
-use std::path::{Path, PathBuf};
+use image::imageops::FilterType;
+use std::{env, fs, path::PathBuf};
 
 fn main() {
-    println!("cargo:rerun-if-changed=assets/LC-SIM.ico");
-    println!("cargo:rerun-if-changed=assets/LC-SIM.png");
-
-    // 1. Decode icon to raw 256x256 RGBA bytes for egui's runtime window/taskbar icon
-    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
-    let rgba_out = out_dir.join("icon.rgba");
-
-    let img_source = if Path::new("assets/LC-SIM.png").exists() {
-        Path::new("assets/LC-SIM.png")
-    } else {
-        Path::new("assets/LC-SIM.ico")
-    };
-
-    let img = image::open(img_source).expect("Failed to open LC-SIM icon asset");
-    let rgba = img
-        .resize_exact(256, 256, image::imageops::FilterType::Lanczos3)
-        .to_rgba8();
-    fs::write(&rgba_out, rgba.as_raw()).expect("Failed to write icon.rgba to OUT_DIR");
-
-    // 2. Embed LC-SIM.ico into the Windows .exe resource (Explorer & shortcut icon)
+    println!("cargo:rerun-if-changed=assets");
+    let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
+    // app.png: the icon of the window and the taskbar. logo.png: the logo on top in the window.
+    for (from, to, size) in [("assets/app.png", "icon.rgba", 256), ("assets/logo.png", "logo.rgba", 168)] {
+        let picture = image::open(from).expect("missing picture in assets");
+        let rgba = picture.resize_exact(size, size, FilterType::Lanczos3).to_rgba8();
+        fs::write(out.join(to), rgba.as_raw()).expect("could not write the picture");
+    }
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        let ico_path = Path::new("assets/LC-SIM.ico");
-        if ico_path.exists() {
-            let mut res = winresource::WindowsResource::new();
-            res.set_icon("assets/LC-SIM.ico");
-            res.compile().expect("Failed to embed Windows icon resource");
-        }
+        let mut res = winresource::WindowsResource::new();
+        res.set_icon("assets/app.ico");
+        res.set("ProductName", "LCRacing LMU Result Tracker");
+        res.set("FileDescription", "LCRacing LMU Result Tracker");
+        res.compile().expect("could not put the icon into the program");
     }
 }

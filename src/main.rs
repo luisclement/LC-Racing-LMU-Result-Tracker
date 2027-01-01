@@ -1,28 +1,25 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod icons;
+mod look;
+
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
+use look::*;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use quick_xml::events::Event as XmlEvent;
 use quick_xml::Reader;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
-
-// --- Color Palette (Modern Dark Motorsport Telemetry Theme) ---
-const BG_APP: egui::Color32 = egui::Color32::from_rgb(13, 17, 23);
-const BG_PANEL: egui::Color32 = egui::Color32::from_rgb(20, 25, 34);
-const BG_CARD: egui::Color32 = egui::Color32::from_rgb(26, 33, 45);
-const BORDER_SUBTLE: egui::Color32 = egui::Color32::from_rgb(44, 54, 72);
-const ACCENT_CYAN: egui::Color32 = egui::Color32::from_rgb(56, 189, 248);
-const ACCENT_GREEN: egui::Color32 = egui::Color32::from_rgb(74, 222, 128);
-const ACCENT_PURPLE: egui::Color32 = egui::Color32::from_rgb(198, 120, 255);
-const ACCENT_AMBER: egui::Color32 = egui::Color32::from_rgb(251, 191, 36);
-const ACCENT_RED: egui::Color32 = egui::Color32::from_rgb(248, 113, 113);
-const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(148, 163, 184);
 
 #[derive(Clone, Debug)]
 struct RaceFinish {
@@ -34,6 +31,8 @@ struct RaceFinish {
     finish_status: String,
     fuel_start: Option<f64>,
     fuel_end: Option<f64>,
+    ve_start: Option<f64>,
+    ve_end: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -57,6 +56,9 @@ struct SessionRecord {
     finish_status: String,
     fuel_start: Option<f64>,
     fuel_end: Option<f64>,
+    ve_start: Option<f64>,
+    ve_end: Option<f64>,
+    laps_completed: u32,
     date: String,
 }
 
@@ -79,6 +81,9 @@ struct PersonalBest {
     race_finishes: Vec<RaceFinish>,
     fuel_start: Option<f64>,
     fuel_end: Option<f64>,
+    ve_start: Option<f64>,
+    ve_end: Option<f64>,
+    laps_completed: u32,
     date: String,
     sessions_count: u32,
 }
@@ -110,8 +115,132 @@ enum SortColumn {
     BestLap,
     Delta,
     Pos,
+    FuelRatio,
     Source,
     Date,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ColumnId {
+    Track,
+    Car,
+    Class,
+    Driver,
+    BestLap,
+    RefTime,
+    VsRef,
+    Theoretical,
+    S1,
+    S2,
+    S3,
+    Session,
+    Pos,
+    Fuel,
+    Ve,
+    FuelRatio,
+    Source,
+    DateTime,
+    Runs,
+}
+
+impl ColumnId {
+    const ALL: &'static [ColumnId] = &[
+        ColumnId::Track,
+        ColumnId::Car,
+        ColumnId::Class,
+        ColumnId::Driver,
+        ColumnId::BestLap,
+        ColumnId::RefTime,
+        ColumnId::VsRef,
+        ColumnId::Theoretical,
+        ColumnId::S1,
+        ColumnId::S2,
+        ColumnId::S3,
+        ColumnId::Session,
+        ColumnId::Pos,
+        ColumnId::Fuel,
+        ColumnId::Ve,
+        ColumnId::FuelRatio,
+        ColumnId::Source,
+        ColumnId::DateTime,
+        ColumnId::Runs,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            ColumnId::Track => "track",
+            ColumnId::Car => "car",
+            ColumnId::Class => "class",
+            ColumnId::Driver => "driver",
+            ColumnId::BestLap => "best_lap",
+            ColumnId::RefTime => "ref_time",
+            ColumnId::VsRef => "vs_ref",
+            ColumnId::Theoretical => "theoretical",
+            ColumnId::S1 => "s1",
+            ColumnId::S2 => "s2",
+            ColumnId::S3 => "s3",
+            ColumnId::Session => "session",
+            ColumnId::Pos => "pos",
+            ColumnId::Fuel => "fuel",
+            ColumnId::Ve => "ve",
+            ColumnId::FuelRatio => "fuel_ratio",
+            ColumnId::Source => "source",
+            ColumnId::DateTime => "date_time",
+            ColumnId::Runs => "runs",
+        }
+    }
+
+    fn from_key(k: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|c| c.key() == k)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            ColumnId::Track => "Track",
+            ColumnId::Car => "Car",
+            ColumnId::Class => "Class",
+            ColumnId::Driver => "Driver",
+            ColumnId::BestLap => "Best Lap",
+            ColumnId::RefTime => "Ref Time",
+            ColumnId::VsRef => "vs Ref",
+            ColumnId::Theoretical => "Theoretical",
+            ColumnId::S1 => "Best S1",
+            ColumnId::S2 => "Best S2",
+            ColumnId::S3 => "Best S3",
+            ColumnId::Session => "Session",
+            ColumnId::Pos => "Pos",
+            ColumnId::Fuel => "Fuel",
+            ColumnId::Ve => "VE",
+            ColumnId::FuelRatio => "Fuel Ratio",
+            ColumnId::Source => "Source",
+            ColumnId::DateTime => "Date / Time",
+            ColumnId::Runs => "Runs",
+        }
+    }
+
+    fn column_spec(self, k: f32) -> Column {
+        match self {
+            ColumnId::Track => Column::initial(165.0 * k).at_least(95.0 * k),
+            ColumnId::Car => Column::initial(155.0 * k).at_least(95.0 * k),
+            ColumnId::Class => Column::initial(64.0 * k),
+            ColumnId::Driver => Column::initial(125.0 * k).at_least(90.0 * k),
+            ColumnId::BestLap => Column::initial(82.0 * k),
+            ColumnId::RefTime => Column::initial(78.0 * k),
+            ColumnId::VsRef => Column::initial(80.0 * k),
+            ColumnId::Theoretical => Column::initial(82.0 * k),
+            ColumnId::S1 => Column::initial(62.0 * k),
+            ColumnId::S2 => Column::initial(62.0 * k),
+            ColumnId::S3 => Column::initial(62.0 * k),
+            ColumnId::Session => Column::initial(72.0 * k),
+            ColumnId::Pos => Column::initial(74.0 * k),
+            ColumnId::Fuel => Column::initial(86.0 * k),
+            ColumnId::Ve => Column::initial(86.0 * k),
+            ColumnId::FuelRatio => Column::initial(84.0 * k),
+            ColumnId::Source => Column::initial(84.0 * k),
+            ColumnId::DateTime => Column::initial(124.0 * k),
+            ColumnId::Runs => Column::initial(48.0 * k),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -122,6 +251,10 @@ struct AppConfig {
     purple_overall_sectors: Option<bool>,
     split_by_session: Option<bool>,
     show_all_sessions: Option<bool>,
+    live_capture_enabled: Option<bool>,
+    hidden_columns: Vec<String>,
+    colour: Option<String>,
+    text_size: Option<String>,
 }
 
 fn config_dir() -> PathBuf {
@@ -140,6 +273,10 @@ fn config_path() -> PathBuf {
 
 fn overrides_path() -> PathBuf {
     config_dir().join("driver_overrides.txt")
+}
+
+fn live_resources_path() -> PathBuf {
+    config_dir().join("live_resources.txt")
 }
 
 fn load_config_from(path: &Path) -> AppConfig {
@@ -161,6 +298,18 @@ fn load_config_from(path: &Path) -> AppConfig {
                     "show_all_sessions" => {
                         cfg.show_all_sessions = Some(val == "true" || val == "1");
                     }
+                    "live_capture_enabled" => {
+                        cfg.live_capture_enabled = Some(val == "true" || val == "1");
+                    }
+                    "colour" => cfg.colour = Some(val),
+                    "text_size" => cfg.text_size = Some(val),
+                    "hidden_columns" => {
+                        cfg.hidden_columns = val
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                    }
                     _ => {}
                 }
             }
@@ -169,6 +318,7 @@ fn load_config_from(path: &Path) -> AppConfig {
     cfg
 }
 
+#[allow(clippy::too_many_arguments)]
 fn save_config_to(
     path: &Path,
     results_dir: &str,
@@ -177,18 +327,27 @@ fn save_config_to(
     purple_overall: bool,
     split_by_session: bool,
     show_all_sessions: bool,
+    live_capture_enabled: bool,
+    hidden_columns: &HashSet<ColumnId>,
+    look: &Look,
 ) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
+    let mut hidden_keys: Vec<&str> = hidden_columns.iter().map(|c| c.key()).collect();
+    hidden_keys.sort();
     let content = format!(
-        "results_dir={}\ndriver_name={}\nmy_driver_name={}\npurple_overall_sectors={}\nsplit_by_session={}\nshow_all_sessions={}\n",
+        "results_dir={}\ndriver_name={}\nmy_driver_name={}\npurple_overall_sectors={}\nsplit_by_session={}\nshow_all_sessions={}\nlive_capture_enabled={}\nhidden_columns={}\ncolour={}\ntext_size={}\n",
         results_dir.trim(),
         driver_name.trim(),
         my_driver_name.trim(),
         purple_overall,
         split_by_session,
-        show_all_sessions
+        show_all_sessions,
+        live_capture_enabled,
+        hidden_keys.join(","),
+        look.colour,
+        look.text_size
     );
     let _ = fs::write(path, content);
 }
@@ -389,7 +548,12 @@ fn format_race_history_tooltip(rec: &PersonalBest) -> String {
             (Some(fs), None) => format!(" | Fuel: {}", format_fuel_short(fs)),
             _ => String::new(),
         };
-        lines.push(format!("{}  —  {}{}{}{}", rf.date, pos_txt, grid_txt, status_txt, fuel_txt));
+        let ve_txt = match (rf.ve_start, rf.ve_end) {
+            (Some(vs), Some(ve)) => format!(" | VE: {}→{}", format_ve_short(vs), format_ve_short(ve)),
+            (Some(vs), None) => format!(" | VE: {}", format_ve_short(vs)),
+            _ => String::new(),
+        };
+        lines.push(format!("{}  —  {}{}{}{}{}", rf.date, pos_txt, grid_txt, status_txt, fuel_txt, ve_txt));
     }
     lines.join("\n")
 }
@@ -453,6 +617,536 @@ fn format_fuel_tooltip(rec: &PersonalBest) -> String {
         (None, Some(e)) => format!("{} End Fuel: {}", rec.session_type, format_fuel_detailed(e)),
         (None, None) => {
             "No fuel data in XML (LMU omits per-lap fuel in some multiplayer sessions)".to_string()
+        }
+    }
+}
+
+fn class_uses_ve(car_class: &str) -> bool {
+    let c = car_class.to_lowercase();
+    c.contains("hyp") || c.contains("gt3")
+}
+
+fn ve_to_percent(v: f64) -> f64 {
+    if v <= 1.05 {
+        (v * 100.0).clamp(0.0, 100.0)
+    } else {
+        v.clamp(0.0, 100.0)
+    }
+}
+
+fn format_ve_short(v: f64) -> String {
+    format!("{:.0}%", ve_to_percent(v))
+}
+
+fn format_ve_detailed(v: f64) -> String {
+    format!("{:.1}%", ve_to_percent(v))
+}
+
+fn format_ve_cell(session_type: &str, start: Option<f64>, end: Option<f64>) -> String {
+    if session_type == "Race" {
+        match (start, end) {
+            (Some(s), Some(e)) => format!("{}→{}", format_ve_short(s), format_ve_short(e)),
+            (Some(s), None) => format_ve_short(s),
+            (None, Some(e)) => format!("?→{}", format_ve_short(e)),
+            (None, None) => "-".to_string(),
+        }
+    } else {
+        match start {
+            Some(s) => format_ve_short(s),
+            None => "-".to_string(),
+        }
+    }
+}
+
+fn format_ve_tooltip(rec: &PersonalBest) -> String {
+    match (rec.ve_start, rec.ve_end) {
+        (Some(s), Some(e)) => {
+            let sp = ve_to_percent(s);
+            let ep = ve_to_percent(e);
+            let delta = sp - ep;
+            let delta_str = if delta >= 0.0 {
+                format!("{:.1}% used", delta)
+            } else {
+                format!("+{:.1}% (recharged)", -delta)
+            };
+            format!(
+                "{} Virtual Energy\nStart: {:.1}%\nEnd: {:.1}%\nNet: {}",
+                rec.session_type, sp, ep, delta_str
+            )
+        }
+        (Some(s), None) => format!(
+            "{} Start Virtual Energy: {}",
+            rec.session_type,
+            format_ve_detailed(s)
+        ),
+        (None, Some(e)) => format!(
+            "{} End Virtual Energy: {}",
+            rec.session_type,
+            format_ve_detailed(e)
+        ),
+        (None, None) => {
+            if class_uses_ve(&rec.car_class) {
+                "No Virtual Energy data in XML (LMU omits per-lap VE in some multiplayer sessions)"
+                    .to_string()
+            } else {
+                "Virtual Energy applies to Hypercar and LMGT3 classes only".to_string()
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct LiveResourceEntry {
+    fuel_start: Option<f64>,
+    fuel_end: Option<f64>,
+    ve_start: Option<f64>,
+    ve_end: Option<f64>,
+}
+
+fn normalize_live_key(track: &str, session_type: &str, driver_name: &str) -> String {
+    format!(
+        "{}|{}|{}",
+        track.trim().to_lowercase(),
+        session_type.trim().to_lowercase(),
+        driver_name.trim().to_lowercase()
+    )
+}
+
+fn format_opt_f64(v: Option<f64>) -> String {
+    v.map(|x| format!("{:.5}", x)).unwrap_or_default()
+}
+
+fn parse_opt_f64(s: &str) -> Option<f64> {
+    let t = s.trim();
+    if t.is_empty() {
+        None
+    } else {
+        t.parse::<f64>().ok()
+    }
+}
+
+fn load_live_resources_from(path: &Path) -> HashMap<String, LiveResourceEntry> {
+    let mut map = HashMap::new();
+    if let Ok(content) = fs::read_to_string(path) {
+        for line in content.lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() >= 5 && !parts[0].is_empty() {
+                map.insert(
+                    parts[0].to_string(),
+                    LiveResourceEntry {
+                        fuel_start: parse_opt_f64(parts[1]),
+                        fuel_end: parse_opt_f64(parts[2]),
+                        ve_start: parse_opt_f64(parts[3]),
+                        ve_end: parse_opt_f64(parts[4]),
+                    },
+                );
+            }
+        }
+    }
+    map
+}
+
+fn save_live_resources_to(path: &Path, map: &HashMap<String, LiveResourceEntry>) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut lines: Vec<String> = map
+        .iter()
+        .map(|(k, v)| {
+            format!(
+                "{}\t{}\t{}\t{}\t{}",
+                k,
+                format_opt_f64(v.fuel_start),
+                format_opt_f64(v.fuel_end),
+                format_opt_f64(v.ve_start),
+                format_opt_f64(v.ve_end)
+            )
+        })
+        .collect();
+    lines.sort();
+    let _ = fs::write(path, lines.join("\n"));
+}
+
+#[derive(Clone, Debug, Default)]
+struct LiveApiSharedState {
+    connected: bool,
+    status_text: String,
+    dirty_resources: bool,
+    resources: HashMap<String, LiveResourceEntry>,
+    my_driver_name: String,
+}
+
+fn normalize_rest_session(raw: &str) -> &'static str {
+    let u = raw.to_uppercase();
+    if u.contains("RACE") {
+        "Race"
+    } else if u.contains("QUAL") {
+        "Qualy"
+    } else if u.contains("WARM") {
+        "Warmup"
+    } else if u.contains("TEST") {
+        "Training"
+    } else {
+        "Practice"
+    }
+}
+
+fn http_get_local_6397(path: &str) -> Option<String> {
+    let addr: SocketAddr = "127.0.0.1:6397".parse().ok()?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(220)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: 127.0.0.1:6397\r\nConnection: close\r\nAccept: application/json\r\n\r\n",
+        path
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (headers, body) = text.split_once("\r\n\r\n")?;
+    if !headers.starts_with("HTTP/1.1 200") && !headers.starts_with("HTTP/1.0 200") {
+        return None;
+    }
+
+    if headers.to_lowercase().contains("transfer-encoding: chunked") {
+        let mut decoded = String::new();
+        let mut rest = body;
+        while let Some((size_hex, after_size)) = rest.split_once("\r\n") {
+            let size = usize::from_str_radix(size_hex.trim(), 16).unwrap_or(0);
+            if size == 0 || after_size.len() < size {
+                break;
+            }
+            decoded.push_str(&after_size[..size]);
+            rest = after_size[size..].trim_start_matches("\r\n");
+        }
+        Some(decoded)
+    } else {
+        Some(body.to_string())
+    }
+}
+
+fn json_f64_any(obj: &serde_json::Value, keys: &[&str]) -> Option<f64> {
+    for k in keys {
+        if let Some(v) = obj.get(*k).and_then(|x| x.as_f64()) {
+            if v.is_finite() && v >= 0.0 {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn json_str_any<'a>(obj: &'a serde_json::Value, keys: &[&str]) -> &'a str {
+    for k in keys {
+        if let Some(s) = obj.get(*k).and_then(|x| x.as_str()) {
+            if !s.trim().is_empty() {
+                return s.trim();
+            }
+        }
+    }
+    ""
+}
+
+#[derive(Clone, Debug)]
+struct LiveSample {
+    track: String,
+    session_type: String,
+    driver_name: String,
+    car_class: String,
+    fuel: Option<f64>,
+    ve: Option<f64>,
+}
+
+fn parse_lmu_rest_snapshot(
+    session_json: &str,
+    standings_json: &str,
+    my_driver_name: &str,
+) -> Option<LiveSample> {
+    let sess: serde_json::Value = serde_json::from_str(session_json).ok()?;
+    let track = json_str_any(&sess, &["trackName", "track", "venueName"]).to_string();
+    if track.is_empty() {
+        return None;
+    }
+    let session_type =
+        normalize_rest_session(json_str_any(&sess, &["session", "sessionType"])).to_string();
+
+    let standings: serde_json::Value = serde_json::from_str(standings_json).ok()?;
+    let arr = standings.as_array()?;
+    let mine = my_driver_name.trim().to_lowercase();
+
+    let player_obj = arr
+        .iter()
+        .find(|v| {
+            v.get("player").and_then(|b| b.as_bool()) == Some(true)
+                || v.get("isPlayer").and_then(|b| b.as_bool()) == Some(true)
+        })
+        .or_else(|| {
+            if mine.is_empty() {
+                None
+            } else {
+                arr.iter().find(|v| {
+                    json_str_any(v, &["driverName", "name"])
+                        .to_lowercase()
+                        .contains(&mine)
+                })
+            }
+        })?;
+
+    let driver_name = json_str_any(player_obj, &["driverName", "name"]).to_string();
+    let car_class = json_str_any(player_obj, &["carClass", "vehicleClass"]).to_string();
+    let fuel = json_f64_any(player_obj, &["fuelFraction", "fuel"])
+        .filter(|&v| v > 0.0001);
+    let ve = json_f64_any(
+        player_obj,
+        &["veFraction", "virtualEnergy", "virtualEnergyFraction", "ve"],
+    )
+    .filter(|&v| v > 0.0001);
+
+    Some(LiveSample {
+        track,
+        session_type,
+        driver_name,
+        car_class,
+        fuel,
+        ve,
+    })
+}
+
+fn spawn_live_capture_thread(
+    enabled: Arc<AtomicBool>,
+    shared: Arc<Mutex<LiveApiSharedState>>,
+    ctx: egui::Context,
+) {
+    thread::spawn(move || {
+        let mut active_key = String::new();
+        let mut active_entry = LiveResourceEntry::default();
+
+        loop {
+            if !enabled.load(Ordering::Relaxed) {
+                if let Ok(mut st) = shared.lock() {
+                    if st.connected || !st.status_text.is_empty() {
+                        st.connected = false;
+                        st.status_text.clear();
+                        ctx.request_repaint();
+                    }
+                }
+                thread::sleep(Duration::from_millis(600));
+                continue;
+            }
+
+            let my_name = shared
+                .lock()
+                .map(|s| s.my_driver_name.clone())
+                .unwrap_or_default();
+
+            let sample_opt = match (
+                http_get_local_6397("/rest/watch/sessionInfo"),
+                http_get_local_6397("/rest/watch/standings"),
+            ) {
+                (Some(s_json), Some(st_json)) => {
+                    parse_lmu_rest_snapshot(&s_json, &st_json, &my_name)
+                }
+                _ => None,
+            };
+
+            if let Some(sample) = sample_opt {
+                let key = normalize_live_key(&sample.track, &sample.session_type, &sample.driver_name);
+                if key != active_key {
+                    active_key = key.clone();
+                    active_entry = LiveResourceEntry::default();
+                }
+
+                let mut changed = false;
+                if let Some(f) = sample.fuel {
+                    if active_entry.fuel_start.is_none() {
+                        active_entry.fuel_start = Some(f);
+                        changed = true;
+                    }
+                    if active_entry.fuel_end.map(|e| (e - f).abs() > 0.0005).unwrap_or(true) {
+                        active_entry.fuel_end = Some(f);
+                        changed = true;
+                    }
+                }
+                if class_uses_ve(&sample.car_class) {
+                    if let Some(v) = sample.ve {
+                        if active_entry.ve_start.is_none() {
+                            active_entry.ve_start = Some(v);
+                            changed = true;
+                        }
+                        if active_entry.ve_end.map(|e| (e - v).abs() > 0.0005).unwrap_or(true) {
+                            active_entry.ve_end = Some(v);
+                            changed = true;
+                        }
+                    }
+                }
+
+                let f_str = sample.fuel.map(format_fuel_short).unwrap_or_else(|| "-".to_string());
+                let v_str = if class_uses_ve(&sample.car_class) {
+                    sample.ve.map(format_ve_short).unwrap_or_else(|| "-".to_string())
+                } else {
+                    "N/A".to_string()
+                };
+                let summary = format!(
+                    "{} • {} • Fuel {} • VE {}",
+                    sample.track, sample.session_type, f_str, v_str
+                );
+
+                if let Ok(mut st) = shared.lock() {
+                    st.connected = true;
+                    st.status_text = summary;
+                    if changed && (active_entry.fuel_start.is_some() || active_entry.ve_start.is_some()) {
+                        st.resources.insert(key, active_entry.clone());
+                        save_live_resources_to(&live_resources_path(), &st.resources);
+                        st.dirty_resources = true;
+                    }
+                }
+                ctx.request_repaint();
+                thread::sleep(Duration::from_secs(2));
+            } else {
+                if let Ok(mut st) = shared.lock() {
+                    if st.connected || st.status_text != "Waiting for LMU (port 6397)" {
+                        st.connected = false;
+                        st.status_text = "Waiting for LMU (port 6397)".to_string();
+                        ctx.request_repaint();
+                    }
+                }
+                thread::sleep(Duration::from_secs(4));
+            }
+        }
+    });
+}
+
+#[derive(Clone, Debug)]
+enum FuelRatioInfo {
+    /// Hypercar / LMGT3: Fuel tank % used per 1% Virtual Energy used
+    VeRatio {
+        measured: f64,
+        recommended: f64,
+        fuel_used_pct: f64,
+        ve_used_pct: f64,
+    },
+    /// LMP2 / GTE: Fuel burn per lap
+    PerLap {
+        per_lap: f64,
+        is_fraction: bool,
+        laps: u32,
+    },
+}
+
+fn compute_fuel_ratio(
+    car_class: &str,
+    fuel_start: Option<f64>,
+    fuel_end: Option<f64>,
+    ve_start: Option<f64>,
+    ve_end: Option<f64>,
+    laps_completed: u32,
+) -> Option<FuelRatioInfo> {
+    let (fs, fe) = (fuel_start?, fuel_end?);
+    let fuel_used = fs - fe;
+    if fuel_used <= 0.001 {
+        return None;
+    }
+
+    if class_uses_ve(car_class) {
+        if let (Some(vs), Some(ve)) = (ve_start, ve_end) {
+            let ve_used_pct = ve_to_percent(vs) - ve_to_percent(ve);
+            if ve_used_pct > 0.5 {
+                let fuel_used_pct = if fs <= 1.05 && fe <= 1.05 {
+                    fuel_used * 100.0
+                } else {
+                    fuel_used
+                };
+                let measured = fuel_used_pct / ve_used_pct;
+                let recommended = (measured * 1.02).min(1.0);
+                return Some(FuelRatioInfo::VeRatio {
+                    measured,
+                    recommended,
+                    fuel_used_pct,
+                    ve_used_pct,
+                });
+            }
+        }
+    }
+
+    if laps_completed > 0 {
+        let is_fraction = fs <= 1.05 && fe <= 1.05;
+        let per_lap = fuel_used / (laps_completed as f64);
+        return Some(FuelRatioInfo::PerLap {
+            per_lap,
+            is_fraction,
+            laps: laps_completed,
+        });
+    }
+
+    None
+}
+
+fn format_fuel_ratio_cell(info: Option<&FuelRatioInfo>) -> String {
+    match info {
+        Some(FuelRatioInfo::VeRatio { recommended, .. }) => format!("{:.2}", (recommended + 1e-9).min(1.0)),
+        Some(FuelRatioInfo::PerLap {
+            per_lap,
+            is_fraction,
+            ..
+        }) => {
+            if *is_fraction {
+                format!("{:.1}%/L", per_lap * 100.0)
+            } else {
+                format!("{:.2}L/L", per_lap)
+            }
+        }
+        None => "-".to_string(),
+    }
+}
+
+fn format_fuel_ratio_tooltip(info: Option<&FuelRatioInfo>, car_class: &str) -> String {
+    match info {
+        Some(FuelRatioInfo::VeRatio {
+            measured,
+            recommended,
+            fuel_used_pct,
+            ve_used_pct,
+        }) => format!(
+            "Ideal Pit Fuel Ratio (for future races)\nMeasured Fuel/VE: {:.2} ({:.1}% fuel / {:.1}% VE)\nRecommended (+2% safety): {:.2}\nEst. Full 100% VE Stint: {:.0}% fuel tank",
+            measured,
+            fuel_used_pct,
+            ve_used_pct,
+            recommended,
+            (recommended * 100.0).min(100.0)
+        ),
+        Some(FuelRatioInfo::PerLap {
+            per_lap,
+            is_fraction,
+            laps,
+        }) => {
+            if *is_fraction {
+                let pct = per_lap * 100.0;
+                format!(
+                    "Non-VE Class Fuel Burn ({} laps)\nPer Lap: {:.2}% tank\n10 Laps: {:.0}%  |  20 Laps: {:.0}%",
+                    laps,
+                    pct,
+                    (pct * 10.0).min(100.0),
+                    (pct * 20.0).min(100.0)
+                )
+            } else {
+                format!(
+                    "Non-VE Class Fuel Burn ({} laps)\nPer Lap: {:.2} L\n10 Laps: {:.1} L  |  20 Laps: {:.1} L",
+                    laps,
+                    per_lap,
+                    per_lap * 10.0,
+                    per_lap * 20.0
+                )
+            }
+        }
+        None => {
+            if class_uses_ve(car_class) {
+                "Requires both Fuel and VE start/end data to calculate ideal pit Fuel Ratio".to_string()
+            } else {
+                "Requires Fuel start/end and completed laps to calculate fuel burn per lap".to_string()
+            }
         }
     }
 }
@@ -536,6 +1230,9 @@ fn collect_driver_options(
 }
 
 struct LmuPbApp {
+    page: Page,
+    look: Look,
+    logo: egui::TextureHandle,
     results_dir: String,
     driver_name: String,
     my_driver_name: String,
@@ -548,6 +1245,10 @@ struct LmuPbApp {
     purple_overall_sectors: bool,
     split_by_session: bool,
     show_all_sessions: bool,
+    live_capture_enabled: bool,
+    live_enabled_flag: Arc<AtomicBool>,
+    live_shared: Arc<Mutex<LiveApiSharedState>>,
+    hidden_columns: HashSet<ColumnId>,
     sort_col: SortColumn,
     sort_asc: bool,
     files_parsed: usize,
@@ -568,11 +1269,21 @@ struct LmuPbApp {
 
 impl LmuPbApp {
     fn new(ctx: egui::Context) -> Self {
-        apply_modern_theme(&ctx);
 
         let default_path =
             r"C:\Program Files (x86)\Steam\steamapps\common\Le Mans Ultimate\UserData\Log\Results";
         let cfg = load_config_from(&config_path());
+        let mut look = Look::default();
+        if let Some(c) = cfg.colour.filter(|c| COLOURS.iter().any(|x| x.0 == c)) {
+            look.colour = c;
+        }
+        if let Some(s) = cfg.text_size.filter(|s| TEXT_SIZES.iter().any(|x| x.0 == s)) {
+            look.text_size = s;
+        }
+        load_fonts(&ctx);
+        look.apply(&ctx);
+        let picture = egui::ColorImage::from_rgba_unmultiplied([168, 168], include_bytes!(concat!(env!("OUT_DIR"), "/logo.rgba")));
+        let logo = ctx.load_texture("logo", picture, egui::TextureOptions::LINEAR);
         let driver_overrides = load_driver_overrides_from(&overrides_path());
 
         let results_dir = cfg.results_dir.unwrap_or_else(|| default_path.to_string());
@@ -583,8 +1294,33 @@ impl LmuPbApp {
         let purple_overall_sectors = cfg.purple_overall_sectors.unwrap_or(true);
         let split_by_session = cfg.split_by_session.unwrap_or(true);
         let show_all_sessions = cfg.show_all_sessions.unwrap_or(false);
+        let live_capture_enabled = cfg.live_capture_enabled.unwrap_or(true);
+        let hidden_columns: HashSet<ColumnId> = cfg
+            .hidden_columns
+            .iter()
+            .filter_map(|k| ColumnId::from_key(k))
+            .filter(|&c| c != ColumnId::Track)
+            .collect();
+
+        let live_enabled_flag = Arc::new(AtomicBool::new(live_capture_enabled));
+        let live_resources = load_live_resources_from(&live_resources_path());
+        let live_shared = Arc::new(Mutex::new(LiveApiSharedState {
+            connected: false,
+            status_text: String::new(),
+            dirty_resources: false,
+            resources: live_resources,
+            my_driver_name: my_driver_name.clone(),
+        }));
+        spawn_live_capture_thread(
+            Arc::clone(&live_enabled_flag),
+            Arc::clone(&live_shared),
+            ctx.clone(),
+        );
 
         let mut app = Self {
+            page: if show_all_sessions { Page::Sessions } else { Page::Bests },
+            look,
+            logo,
             results_dir,
             driver_name,
             my_driver_name,
@@ -597,6 +1333,10 @@ impl LmuPbApp {
             purple_overall_sectors,
             split_by_session,
             show_all_sessions,
+            live_capture_enabled,
+            live_enabled_flag,
+            live_shared,
+            hidden_columns,
             sort_col: SortColumn::Date,
             sort_asc: false,
             files_parsed: 0,
@@ -631,6 +1371,9 @@ impl LmuPbApp {
             self.purple_overall_sectors,
             self.split_by_session,
             self.show_all_sessions,
+            self.live_capture_enabled,
+            &self.hidden_columns,
+            &self.look,
         );
     }
 
@@ -684,7 +1427,7 @@ impl LmuPbApp {
     fn scan_logs(&mut self) {
         let dir = Path::new(&self.results_dir);
         if !dir.exists() {
-            self.status = "Results folder not found. Use Browse to select it.".to_string();
+            self.status = "Results folder not found. Choose it on the Results folder page.".to_string();
             return;
         }
 
@@ -724,6 +1467,11 @@ impl LmuPbApp {
     fn rebuild_records(&mut self) {
         let mut bests: HashMap<String, PersonalBest> = HashMap::new();
         let mut all_list: Vec<PersonalBest> = Vec::new();
+        let live_map = self
+            .live_shared
+            .lock()
+            .map(|st| st.resources.clone())
+            .unwrap_or_default();
 
         for (idx, s) in self.raw_sessions.iter().enumerate() {
             if !session_matches_filter(&s.session_type, &self.session_filter) {
@@ -741,6 +1489,25 @@ impl LmuPbApp {
             let track_pos = s.session_type == "Race" || s.session_type == "Qualy";
             let pos_val = if track_pos { s.position } else { None };
             let cpos_val = if track_pos { s.class_position } else { None };
+            let live_key = normalize_live_key(&s.track, &s.session_type, &s.driver_name);
+            let live_entry = live_map.get(&live_key);
+            let eff_fuel_start = s.fuel_start.or_else(|| live_entry.and_then(|l| l.fuel_start));
+            let eff_fuel_end = s.fuel_end.or_else(|| live_entry.and_then(|l| l.fuel_end));
+            let eff_ve_start = s.ve_start.or_else(|| {
+                if class_uses_ve(&s.car_class) {
+                    live_entry.and_then(|l| l.ve_start)
+                } else {
+                    None
+                }
+            });
+            let eff_ve_end = s.ve_end.or_else(|| {
+                if class_uses_ve(&s.car_class) {
+                    live_entry.and_then(|l| l.ve_end)
+                } else {
+                    None
+                }
+            });
+
             let race_finish = if s.session_type == "Race"
                 && (s.position.is_some()
                     || s.class_position.is_some()
@@ -753,8 +1520,10 @@ impl LmuPbApp {
                     grid_pos: s.grid_pos,
                     class_grid_pos: s.class_grid_pos,
                     finish_status: s.finish_status.clone(),
-                    fuel_start: s.fuel_start,
-                    fuel_end: s.fuel_end,
+                    fuel_start: eff_fuel_start,
+                    fuel_end: eff_fuel_end,
+                    ve_start: eff_ve_start,
+                    ve_end: eff_ve_end,
                 })
             } else {
                 None
@@ -781,8 +1550,11 @@ impl LmuPbApp {
                     best_position: pos_val,
                     best_class_position: cpos_val,
                     race_finishes: race_finish.into_iter().collect(),
-                    fuel_start: s.fuel_start,
-                    fuel_end: s.fuel_end,
+                    fuel_start: eff_fuel_start,
+                    fuel_end: eff_fuel_end,
+                    ve_start: eff_ve_start,
+                    ve_end: eff_ve_end,
+                    laps_completed: s.laps_completed,
                     date: s.date.clone(),
                     sessions_count: 1,
                 });
@@ -811,13 +1583,25 @@ impl LmuPbApp {
                         existing.server_name = s.server_name.clone();
                         existing.date = s.date.clone();
                         existing.driver_name = s.driver_name.clone();
-                        if s.fuel_start.is_some() || s.fuel_end.is_some() {
-                            existing.fuel_start = s.fuel_start;
-                            existing.fuel_end = s.fuel_end;
+                        if eff_fuel_start.is_some() || eff_fuel_end.is_some() {
+                            existing.fuel_start = eff_fuel_start;
+                            existing.fuel_end = eff_fuel_end;
+                            existing.laps_completed = s.laps_completed;
                         }
-                    } else if existing.fuel_start.is_none() && s.fuel_start.is_some() {
-                        existing.fuel_start = s.fuel_start;
-                        existing.fuel_end = s.fuel_end;
+                        if eff_ve_start.is_some() || eff_ve_end.is_some() {
+                            existing.ve_start = eff_ve_start;
+                            existing.ve_end = eff_ve_end;
+                        }
+                    } else {
+                        if existing.fuel_start.is_none() && eff_fuel_start.is_some() {
+                            existing.fuel_start = eff_fuel_start;
+                            existing.fuel_end = eff_fuel_end;
+                            existing.laps_completed = s.laps_completed;
+                        }
+                        if existing.ve_start.is_none() && eff_ve_start.is_some() {
+                            existing.ve_start = eff_ve_start;
+                            existing.ve_end = eff_ve_end;
+                        }
                     }
                     update_min(&mut existing.best_s1, s.best_s1);
                     update_min(&mut existing.best_s2, s.best_s2);
@@ -844,8 +1628,11 @@ impl LmuPbApp {
                     best_position: pos_val,
                     best_class_position: cpos_val,
                     race_finishes: race_finish.into_iter().collect(),
-                    fuel_start: s.fuel_start,
-                    fuel_end: s.fuel_end,
+                    fuel_start: eff_fuel_start,
+                    fuel_end: eff_fuel_end,
+                    ve_start: eff_ve_start,
+                    ve_end: eff_ve_end,
+                    laps_completed: s.laps_completed,
                     date: s.date.clone(),
                     sessions_count: 1,
                 });
@@ -914,7 +1701,7 @@ impl LmuPbApp {
             "Personal Bests"
         };
         self.status = format!(
-            "Scanned {} XML logs ({} sessions){}  •  {} rows ({})  •  Tip: switch to All Sessions to see every race even if slower than your PB",
+            "Read {} files with {} sessions{}. {} rows ({}).",
             self.files_parsed,
             self.raw_sessions.len(),
             fail_note,
@@ -999,6 +1786,36 @@ impl LmuPbApp {
                     if asc { ord } else { ord.reverse() }
                 });
             }
+            SortColumn::FuelRatio => {
+                self.records.sort_by(|a, b| {
+                    let ra = match compute_fuel_ratio(
+                        &a.car_class,
+                        a.fuel_start,
+                        a.fuel_end,
+                        a.ve_start,
+                        a.ve_end,
+                        a.laps_completed,
+                    ) {
+                        Some(FuelRatioInfo::VeRatio { recommended, .. }) => recommended,
+                        Some(FuelRatioInfo::PerLap { per_lap, .. }) => per_lap,
+                        None => f64::INFINITY,
+                    };
+                    let rb = match compute_fuel_ratio(
+                        &b.car_class,
+                        b.fuel_start,
+                        b.fuel_end,
+                        b.ve_start,
+                        b.ve_end,
+                        b.laps_completed,
+                    ) {
+                        Some(FuelRatioInfo::VeRatio { recommended, .. }) => recommended,
+                        Some(FuelRatioInfo::PerLap { per_lap, .. }) => per_lap,
+                        None => f64::INFINITY,
+                    };
+                    let ord = ra.total_cmp(&rb).then(a.track.cmp(&b.track));
+                    if asc { ord } else { ord.reverse() }
+                });
+            }
             SortColumn::Source => {
                 self.records.sort_by(|a, b| {
                     let la = a.best_lap_sec.unwrap_or(f64::INFINITY);
@@ -1050,7 +1867,7 @@ impl LmuPbApp {
             .save_file()
         {
             let mut out = String::from(
-                "Track,Car,Class,Driver,Best Lap,Ref Time,Delta (s),Theoretical,Best S1,Best S2,Best S3,Session,Best Pos,Class Pos,Race History,Fuel Start,Fuel End,Source,Date / Time,Runs\n",
+                "Track,Car,Class,Driver,Best Lap,Ref Time,Delta (s),Theoretical,Best S1,Best S2,Best S3,Session,Best Pos,Class Pos,Race History,Fuel Start,Fuel End,VE Start,VE End,Ideal Fuel Ratio,Source,Date / Time,Runs\n",
             );
             for rec in &rows {
                 let drv = self.effective_driver(rec);
@@ -1082,8 +1899,29 @@ impl LmuPbApp {
                     .fuel_end
                     .map(format_fuel_detailed)
                     .unwrap_or_default();
+                let ve_start_str = rec
+                    .ve_start
+                    .map(format_ve_detailed)
+                    .unwrap_or_default();
+                let ve_end_str = rec
+                    .ve_end
+                    .map(format_ve_detailed)
+                    .unwrap_or_default();
+                let ratio_info = compute_fuel_ratio(
+                    &rec.car_class,
+                    rec.fuel_start,
+                    rec.fuel_end,
+                    rec.ve_start,
+                    rec.ve_end,
+                    rec.laps_completed,
+                );
+                let ratio_str = if ratio_info.is_some() {
+                    format_fuel_ratio_cell(ratio_info.as_ref())
+                } else {
+                    String::new()
+                };
                 let line = format!(
-                    "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                    "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
                     escape_csv(&rec.track),
                     escape_csv(&rec.car),
                     escape_csv(&rec.car_class),
@@ -1101,6 +1939,9 @@ impl LmuPbApp {
                     escape_csv(&history_str),
                     escape_csv(&fuel_start_str),
                     escape_csv(&fuel_end_str),
+                    escape_csv(&ve_start_str),
+                    escape_csv(&ve_end_str),
+                    escape_csv(&ratio_str),
                     source_label(rec.is_community),
                     escape_csv(&rec.date),
                     rec.sessions_count
@@ -1118,39 +1959,6 @@ impl LmuPbApp {
             }
         }
     }
-}
-
-fn apply_modern_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = BG_APP;
-    visuals.panel_fill = BG_APP;
-    visuals.faint_bg_color = egui::Color32::from_rgb(18, 23, 31);
-    visuals.extreme_bg_color = egui::Color32::from_rgb(10, 13, 18);
-    visuals.selection.bg_fill = egui::Color32::from_rgb(30, 64, 110);
-    visuals.selection.stroke = egui::Stroke::new(1.0_f32, ACCENT_CYAN);
-
-    let r = egui::Rounding::same(6.0_f32);
-    visuals.widgets.noninteractive.rounding = r;
-    visuals.widgets.inactive.rounding = r;
-    visuals.widgets.hovered.rounding = r;
-    visuals.widgets.active.rounding = r;
-
-    visuals.widgets.inactive.bg_fill = BG_CARD;
-    visuals.widgets.inactive.weak_bg_fill = BG_CARD;
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER_SUBTLE);
-
-    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(36, 46, 63);
-    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT_CYAN);
-
-    visuals.widgets.active.bg_fill = egui::Color32::from_rgb(45, 58, 80);
-    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT_CYAN);
-
-    ctx.set_visuals(visuals);
-
-    let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-    style.spacing.button_padding = egui::vec2(10.0, 5.0);
-    ctx.set_style(style);
 }
 
 fn escape_csv(value: &str) -> String {
@@ -1241,6 +2049,12 @@ fn parse_xml_str(xml_content: &str, filename: &str, target_driver: &str) -> Vec<
     let mut d_first_lap_fuel_used: Option<f64> = None;
     let mut d_last_lap_fuel: Option<f64> = None;
     let mut d_any_nonzero_fuel = false;
+    let mut d_first_lap_ve: Option<f64> = None;
+    let mut d_first_lap_ve_used: Option<f64> = None;
+    let mut d_last_lap_ve: Option<f64> = None;
+    let mut d_any_nonzero_ve = false;
+    let mut d_laps_completed: u32 = 0;
+    let mut d_lap_tag_count: u32 = 0;
 
     let mut lap_s1: Option<f64> = None;
     let mut lap_s2: Option<f64> = None;
@@ -1277,12 +2091,21 @@ fn parse_xml_str(xml_content: &str, filename: &str, target_driver: &str) -> Vec<
                     d_first_lap_fuel_used = None;
                     d_last_lap_fuel = None;
                     d_any_nonzero_fuel = false;
+                    d_first_lap_ve = None;
+                    d_first_lap_ve_used = None;
+                    d_last_lap_ve = None;
+                    d_any_nonzero_ve = false;
+                    d_laps_completed = 0;
+                    d_lap_tag_count = 0;
                 } else if in_driver && tag == "Lap" {
+                    d_lap_tag_count += 1;
                     lap_s1 = None;
                     lap_s2 = None;
                     lap_s3 = None;
                     let mut lap_fuel: Option<f64> = None;
                     let mut lap_fuel_used: Option<f64> = None;
+                    let mut lap_ve: Option<f64> = None;
+                    let mut lap_ve_used: Option<f64> = None;
                     for attr in e.attributes().flatten() {
                         if let Ok(val) = attr.unescape_value() {
                             if let Ok(num) = val.parse::<f64>() {
@@ -1293,6 +2116,15 @@ fn parse_xml_str(xml_content: &str, filename: &str, target_driver: &str) -> Vec<
                                     b"fuel" | b"Fuel" if num >= 0.0 => lap_fuel = Some(num),
                                     b"fuelUsed" | b"fuelused" | b"FuelUsed" if num >= 0.0 => {
                                         lap_fuel_used = Some(num)
+                                    }
+                                    b"ve" | b"VE" | b"virtualEnergy" if num >= 0.0 => {
+                                        lap_ve = Some(num)
+                                    }
+                                    b"veUsed" | b"veused" | b"VeUsed" | b"VEUsed"
+                                    | b"virtualEnergyUsed"
+                                        if num >= 0.0 =>
+                                    {
+                                        lap_ve_used = Some(num)
                                     }
                                     _ => {}
                                 }
@@ -1308,6 +2140,16 @@ fn parse_xml_str(xml_content: &str, filename: &str, target_driver: &str) -> Vec<
                             d_first_lap_fuel_used = lap_fuel_used;
                         }
                         d_last_lap_fuel = Some(f);
+                    }
+                    if let Some(v) = lap_ve {
+                        if v > 0.0001 || lap_ve_used.unwrap_or(0.0) > 0.0001 {
+                            d_any_nonzero_ve = true;
+                        }
+                        if d_first_lap_ve.is_none() {
+                            d_first_lap_ve = Some(v);
+                            d_first_lap_ve_used = lap_ve_used;
+                        }
+                        d_last_lap_ve = Some(v);
                     }
                 }
                 current_tag = tag;
@@ -1352,6 +2194,11 @@ fn parse_xml_str(xml_content: &str, filename: &str, target_driver: &str) -> Vec<
                             d_class_grid_pos = text.trim().parse::<u32>().ok().filter(|&p| p > 0)
                         }
                         "FinishStatus" => d_finish_status = text.trim().to_string(),
+                        "Laps" => {
+                            if let Ok(n) = text.trim().parse::<u32>() {
+                                d_laps_completed = n;
+                            }
+                        }
                         "BestLapTime" => {
                             if let Ok(sec) = text.parse::<f64>() {
                                 if sec > 10.0 {
@@ -1399,6 +2246,16 @@ fn parse_xml_str(xml_content: &str, filename: &str, target_driver: &str) -> Vec<
                         } else {
                             (None, None)
                         };
+                        let (ve_start, ve_end) = if d_any_nonzero_ve && class_uses_ve(&d_class) {
+                            let start = d_first_lap_ve.map(|v| {
+                                let used = d_first_lap_ve_used.unwrap_or(0.0).max(0.0);
+                                let est = v + used;
+                                if v <= 1.05 { est.min(1.0) } else { est.min(100.0) }
+                            });
+                            (start, d_last_lap_ve)
+                        } else {
+                            (None, None)
+                        };
                         results.push(SessionRecord {
                             source_file: filename.to_string(),
                             track: track.clone(),
@@ -1421,6 +2278,13 @@ fn parse_xml_str(xml_content: &str, filename: &str, target_driver: &str) -> Vec<
                             finish_status: d_finish_status.clone(),
                             fuel_start,
                             fuel_end,
+                            ve_start,
+                            ve_end,
+                            laps_completed: if d_laps_completed > 0 {
+                                d_laps_completed
+                            } else {
+                                d_lap_tag_count
+                            },
                             date: date.clone(),
                         });
                     }
@@ -1485,18 +2349,827 @@ fn session_badge_color(session: &str) -> egui::Color32 {
     }
 }
 
-fn render_kpi_card(ui: &mut egui::Ui, label: &str, value: &str, accent: egui::Color32) {
-    egui::Frame::none()
-        .fill(BG_CARD)
-        .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .rounding(egui::Rounding::same(8.0_f32))
-        .inner_margin(egui::Margin::symmetric(12.0, 8.0))
-        .show(ui, |ui| {
-            ui.vertical(|ui| {
-                ui.label(egui::RichText::new(label).size(11.0).color(TEXT_MUTED));
-                ui.label(egui::RichText::new(value).size(16.0).strong().color(accent));
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Bests,
+    Sessions,
+    Folder,
+    Live,
+    Columns,
+    Settings,
+}
+
+fn version() -> &'static str {
+    let v = env!("CARGO_PKG_VERSION");
+    v.strip_suffix(".0").unwrap_or(v)
+}
+
+fn open_folder(path: &Path) {
+    let _ = std::process::Command::new("explorer").arg(path).spawn();
+}
+
+/// "Name: value" in the line on top
+fn fact(ui: &mut egui::Ui, look: &Look, name: &str, value: &str, colour: egui::Color32) {
+    ui.spacing_mut().item_spacing.x = 4.0;
+    ui.label(egui::RichText::new(format!("{name}:")).color(TEXT_MUTED));
+    ui.label(egui::RichText::new(value).font(look.strong(15.0)).color(colour));
+    ui.add_space(12.0);
+}
+
+/// A list to choose from, with its name above it. True when something else was chosen.
+fn filter_box(ui: &mut egui::Ui, name: &str, width: f32, chosen: &mut String, options: &[String]) -> bool {
+    let before = chosen.clone();
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.set_width(width);
+        ui.label(egui::RichText::new(name).small().color(TEXT_MUTED));
+        egui::ComboBox::from_id_salt(name).width(width).truncate().selected_text(chosen.as_str()).show_ui(ui, |ui| {
+            for o in options {
+                ui.selectable_value(chosen, o.clone(), o);
+            }
+        });
+    });
+    *chosen != before
+}
+
+impl LmuPbApp {
+    fn top(&self, ctx: &egui::Context, live: &(bool, String)) {
+        let rows = self.filtered_records();
+        let tracks = rows.iter().map(|r| r.track.as_str()).collect::<HashSet<_>>().len();
+        let runs: u32 = rows.iter().map(|r| r.sessions_count).sum();
+        let deltas: Vec<f64> = rows.iter().filter_map(|r| r.ref_delta()).collect();
+
+        egui::TopBottomPanel::top("top")
+            .frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::symmetric(18.0, 12.0)))
+            .show_separator_line(false)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Image::new((self.logo.id(), egui::vec2(56.0, 56.0))));
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("LCRacing").font(self.look.strong(27.0)).color(INK));
+                            ui.label(egui::RichText::new("LMU Result Tracker").font(self.look.brand(27.0)).color(BRAND));
+                            ui.label(egui::RichText::new(format!("v{}", version())).color(TEXT_MUTED));
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            if self.watching {
+                                let text = format!("{} files, new ones are added by themselves", self.files_parsed);
+                                fact(ui, &self.look, "Results", &text, INK);
+                            } else {
+                                fact(ui, &self.look, "Results", "folder not found", ACCENT_RED);
+                            }
+                            let live_text = match (self.live_capture_enabled, live.0) {
+                                (false, _) => "off",
+                                (_, false) => "waiting for the game",
+                                _ => live.1.as_str(),
+                            };
+                            fact(ui, &self.look, "Live capture", live_text, INK);
+                            fact(ui, &self.look, "Shown", &format!("{} rows, {} tracks, {} runs", rows.len(), tracks, runs), INK);
+                            if !deltas.is_empty() {
+                                let avg = deltas.iter().sum::<f64>() / deltas.len() as f64;
+                                fact(ui, &self.look, "Against the reference", &format!("{avg:+.3} s on average"), INK);
+                            }
+                        });
+                    });
+                });
+            });
+    }
+
+    fn menu(&mut self, ctx: &egui::Context) {
+        let margin = egui::Margin { left: 18.0, right: 10.0, top: 0.0, bottom: 4.0 };
+        egui::SidePanel::left("menu")
+            .resizable(false)
+            .exact_width(200.0 * self.look.scale())
+            .frame(egui::Frame::none().fill(BG).inner_margin(margin))
+            .show(ctx, |ui| {
+                let mut go = None;
+                ui.spacing_mut().item_spacing.y = 4.0;
+                egui::TopBottomPanel::bottom("pinned")
+                    .frame(egui::Frame::none())
+                    .show_separator_line(false)
+                    .show_inside(ui, |ui| {
+                        if nav(ui, &self.look, "settings", "Settings", self.page == Page::Settings) {
+                            go = Some(Page::Settings);
+                        }
+                    });
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for (title, pages) in [
+                        ("Results", &[(Page::Bests, "trophy", "Personal bests"), (Page::Sessions, "flag", "All sessions")][..]),
+                        ("Set up", &[(Page::Folder, "folder", "Results folder"), (Page::Live, "live", "Live capture"), (Page::Columns, "table", "Columns")][..]),
+                    ] {
+                        group(ui, &self.look, title);
+                        for &(page, pic, name) in pages {
+                            if nav(ui, &self.look, pic, name, self.page == page) {
+                                go = Some(page);
+                            }
+                        }
+                    }
+                });
+                if let Some(page) = go {
+                    self.open(page);
+                }
+            });
+    }
+
+    fn open(&mut self, page: Page) {
+        self.page = page;
+        let all = page == Page::Sessions;
+        if (all || page == Page::Bests) && self.show_all_sessions != all {
+            self.show_all_sessions = all;
+            self.save_config();
+            self.rebuild_records();
+        }
+    }
+
+    fn bottom(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("bottom")
+            .frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::symmetric(18.0, 10.0)))
+            .show_separator_line(false)
+            .show(ctx, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if main_button(ui, &self.look, "Read results again").clicked() {
+                        self.rescan(ctx);
+                    }
+                    if ui.button("Save as CSV").on_hover_text("The rows in the table, for a spreadsheet").clicked() {
+                        self.export_csv();
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(egui::RichText::new(&self.status).color(TEXT_MUTED)).truncate());
+                    });
+                });
+            });
+    }
+
+    fn rescan(&mut self, ctx: &egui::Context) {
+        self.save_config();
+        self.scan_logs();
+        self.start_watching(ctx.clone());
+    }
+
+    fn page_results(&mut self, ui: &mut egui::Ui) {
+        let look = self.look.clone();
+        let (title, intro) = if self.show_all_sessions {
+            ("All sessions", "Every session on its own row, also the ones slower than your best.")
+        } else {
+            ("Personal bests", "The best lap for each track, car and driver.")
+        };
+        heading(ui, &look, title, intro);
+
+        let mut changed = false;
+        card(ui, &look, "", |ui| {
+            let width = ((ui.available_width() - 40.0) / 6.0).floor();
+            let list = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            ui.horizontal(|ui| {
+                filter_box(ui, "Track", width, &mut self.track_filter, &self.tracks);
+                let kinds = list(&["All Sessions", "Training / Practice", "Qualy", "Race", "Warmup"]);
+                changed |= filter_box(ui, "Session", width, &mut self.session_filter, &kinds);
+                let from = list(&["All Sources", "Community", "Local"]);
+                changed |= filter_box(ui, "Online or local", width, &mut self.source_filter, &from);
+                filter_box(ui, "Class", width, &mut self.class_filter, &self.classes);
+                filter_box(ui, "Driver", width, &mut self.driver_filter, &self.drivers);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.set_width(width);
+                    ui.label(egui::RichText::new("Search").small().color(TEXT_MUTED));
+                    ui.add(egui::TextEdit::singleline(&mut self.search_filter).hint_text("Track, car, driver").margin(egui::vec2(10.0, 6.0)).desired_width(width));
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 24.0;
+                if !self.show_all_sessions && switch(ui, &look, &mut self.split_by_session, "Practice, qualifying and race apart") {
+                    changed = true;
+                    self.save_config();
+                }
+                if switch(ui, &look, &mut self.purple_overall_sectors, "Best sectors of the track in purple") {
+                    self.save_config();
+                }
             });
         });
+        if changed {
+            self.rebuild_records();
+        }
+
+        let mut clicked_sort: Option<SortColumn> = None;
+        let mut edited_driver: Option<(String, String)> = None;
+        egui::Frame::none().fill(CARD).rounding(egui::Rounding::same(9.0)).inner_margin(egui::Margin::symmetric(12.0, 8.0)).show(ui, |ui| {
+            egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
+                ui.push_id(&self.look.text_size, |ui| self.table(ui, &mut clicked_sort, &mut edited_driver));
+            });
+        });
+
+        if let Some((key, new_driver)) = edited_driver {
+            if new_driver.trim().is_empty() {
+                self.driver_overrides.remove(&key);
+            } else {
+                self.driver_overrides.insert(key, new_driver);
+            }
+            self.save_driver_overrides();
+            self.refresh_driver_options(false);
+        }
+        if let Some(col) = clicked_sort {
+            self.toggle_sort(col);
+        }
+    }
+
+    fn table(&self, ui: &mut egui::Ui, clicked_sort: &mut Option<SortColumn>, edited_driver: &mut Option<(String, String)>) {
+        let k = self.look.scale();
+                let filtered = self.filtered_records();
+                let visible_cols: Vec<ColumnId> = ColumnId::ALL
+                    .iter()
+                    .copied()
+                    .filter(|c| !self.hidden_columns.contains(c))
+                    .collect();
+
+                let mut table = TableBuilder::new(ui)
+                    .striped(true)
+                    .resizable(true)
+                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+
+                for (i, &col_id) in visible_cols.iter().enumerate() {
+                    if i + 1 == visible_cols.len() {
+                        table = table.column(Column::remainder().at_least(48.0));
+                    } else {
+                        table = table.column(col_id.column_spec(1.12 * k));
+                    }
+                }
+
+                table
+                    .header(32.0 * k, |mut header| {
+                        for &col_id in &visible_cols {
+                            header.col(|ui| match col_id {
+                                ColumnId::Track => {
+                                    let lbl = sort_header_label(
+                                        "Track",
+                                        self.sort_col == SortColumn::Track,
+                                        self.sort_asc,
+                                    );
+                                    if ui.add(egui::Button::new(egui::RichText::new(lbl).strong()).frame(false)).clicked() {
+                                        *clicked_sort = Some(SortColumn::Track);
+                                    }
+                                }
+                                ColumnId::Car => {
+                                    ui.strong("Car");
+                                }
+                                ColumnId::Class => {
+                                    ui.strong("Class");
+                                }
+                                ColumnId::Driver => {
+                                    let lbl = sort_header_label(
+                                        "Driver",
+                                        self.sort_col == SortColumn::Driver,
+                                        self.sort_asc,
+                                    );
+                                    if ui.add(egui::Button::new(egui::RichText::new(lbl).strong()).frame(false)).clicked() {
+                                        *clicked_sort = Some(SortColumn::Driver);
+                                    }
+                                }
+                                ColumnId::BestLap => {
+                                    let lbl = sort_header_label(
+                                        "Best Lap",
+                                        self.sort_col == SortColumn::BestLap,
+                                        self.sort_asc,
+                                    );
+                                    if ui.add(egui::Button::new(egui::RichText::new(lbl).strong()).frame(false)).clicked() {
+                                        *clicked_sort = Some(SortColumn::BestLap);
+                                    }
+                                }
+                                ColumnId::RefTime => {
+                                    ui.strong("Ref Time");
+                                }
+                                ColumnId::VsRef => {
+                                    let lbl = sort_header_label(
+                                        "vs Ref",
+                                        self.sort_col == SortColumn::Delta,
+                                        self.sort_asc,
+                                    );
+                                    if ui.add(egui::Button::new(egui::RichText::new(lbl).strong()).frame(false)).clicked() {
+                                        *clicked_sort = Some(SortColumn::Delta);
+                                    }
+                                }
+                                ColumnId::Theoretical => {
+                                    ui.strong("Theoretical");
+                                }
+                                ColumnId::S1 => {
+                                    ui.strong("Best S1");
+                                }
+                                ColumnId::S2 => {
+                                    ui.strong("Best S2");
+                                }
+                                ColumnId::S3 => {
+                                    ui.strong("Best S3");
+                                }
+                                ColumnId::Session => {
+                                    ui.strong("Session");
+                                }
+                                ColumnId::Pos => {
+                                    let lbl = sort_header_label(
+                                        "Pos",
+                                        self.sort_col == SortColumn::Pos,
+                                        self.sort_asc,
+                                    );
+                                    if ui.add(egui::Button::new(egui::RichText::new(lbl).strong()).frame(false)).clicked() {
+                                        *clicked_sort = Some(SortColumn::Pos);
+                                    }
+                                }
+                                ColumnId::Fuel => {
+                                    ui.strong("Fuel").on_hover_text(
+                                        "Qualy: Start fuel | Race: Start → End fuel (% of tank)",
+                                    );
+                                }
+                                ColumnId::Ve => {
+                                    ui.strong("VE").on_hover_text(
+                                        "Virtual Energy (Hypercar / LMGT3) — Qualy: Start VE | Race: Start → End VE",
+                                    );
+                                }
+                                ColumnId::FuelRatio => {
+                                    let lbl = sort_header_label(
+                                        "Fuel Ratio",
+                                        self.sort_col == SortColumn::FuelRatio,
+                                        self.sort_asc,
+                                    );
+                                    if ui.add(egui::Button::new(egui::RichText::new(lbl).strong()).frame(false))
+                                        .on_hover_text(
+                                            "Hypercar/LMGT3: Ideal pit Fuel Ratio (+2% safety) | LMP2/GTE: Fuel burn per lap",
+                                        )
+                                        .clicked()
+                                    {
+                                        *clicked_sort = Some(SortColumn::FuelRatio);
+                                    }
+                                }
+                                ColumnId::Source => {
+                                    let lbl = sort_header_label(
+                                        "Source",
+                                        self.sort_col == SortColumn::Source,
+                                        self.sort_asc,
+                                    );
+                                    if ui.add(egui::Button::new(egui::RichText::new(lbl).strong()).frame(false)).clicked() {
+                                        *clicked_sort = Some(SortColumn::Source);
+                                    }
+                                }
+                                ColumnId::DateTime => {
+                                    let lbl = sort_header_label(
+                                        "Date / Time",
+                                        self.sort_col == SortColumn::Date,
+                                        self.sort_asc,
+                                    );
+                                    if ui.add(egui::Button::new(egui::RichText::new(lbl).strong()).frame(false)).clicked() {
+                                        *clicked_sort = Some(SortColumn::Date);
+                                    }
+                                }
+                                ColumnId::Runs => {
+                                    ui.strong("Runs");
+                                }
+                            });
+                        }
+                    })
+                    .body(|mut body| {
+                        for rec in &filtered {
+                            let overall = self
+                                .track_overall_sectors
+                                .get(&rec.track)
+                                .copied()
+                                .unwrap_or((None, None, None));
+
+                            body.row(32.0 * k, |mut row| {
+                                for &col_id in &visible_cols {
+                                    row.col(|ui| match col_id {
+                                        ColumnId::Track => {
+                                            ui.label(egui::RichText::new(&rec.track).strong());
+                                        }
+                                        ColumnId::Car => {
+                                            ui.label(&rec.car);
+                                        }
+                                        ColumnId::Class => {
+                                            let col = class_badge_color(&rec.car_class);
+                                            ui.label(
+                                                egui::RichText::new(&rec.car_class)
+                                                    .strong()
+                                                    .color(col),
+                                            );
+                                        }
+                                        ColumnId::Driver => {
+                                            let mut drv = self
+                                                .driver_overrides
+                                                .get(&rec.row_key)
+                                                .cloned()
+                                                .unwrap_or_else(|| rec.driver_name.clone());
+                                            let resp = ui.add(
+                                                egui::TextEdit::singleline(&mut drv)
+                                                    .desired_width(f32::INFINITY)
+.margin(egui::vec2(8.0, 4.0))
+                                                    .hint_text("Assign driver..."),
+                                            );
+                                            if resp.changed() {
+                                                *edited_driver = Some((rec.row_key.clone(), drv));
+                                            }
+                                        }
+                                        ColumnId::BestLap => match rec.best_lap_sec {
+                                            Some(sec) => {
+                                                ui.label(
+                                                    egui::RichText::new(format_lap_time(sec))
+                                                        .monospace()
+                                                        .strong()
+                                                        .color(ACCENT_GREEN),
+                                                );
+                                            }
+                                            None => {
+                                                ui.label(
+                                                    egui::RichText::new("-")
+                                                        .monospace()
+                                                        .color(TEXT_MUTED),
+                                                )
+                                                .on_hover_text(
+                                                    "No valid lap time recorded (e.g. DNF / cut laps)",
+                                                );
+                                            }
+                                        },
+                                        ColumnId::RefTime => {
+                                            let text = rec
+                                                .ref_time()
+                                                .map(format_lap_time)
+                                                .unwrap_or_else(|| "-".to_string());
+                                            ui.label(
+                                                egui::RichText::new(text)
+                                                    .monospace()
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        }
+                                        ColumnId::VsRef => {
+                                            if let (Some(lap), Some(ref_t), Some(delta)) =
+                                                (rec.best_lap_sec, rec.ref_time(), rec.ref_delta())
+                                            {
+                                                let pct = (lap / ref_t) * 100.0;
+                                                let color = if delta <= 0.0 {
+                                                    ACCENT_PURPLE
+                                                } else if pct <= 101.5 {
+                                                    ACCENT_GREEN
+                                                } else if pct <= 103.5 {
+                                                    ACCENT_AMBER
+                                                } else {
+                                                    ACCENT_RED
+                                                };
+                                                ui.label(
+                                                    egui::RichText::new(format!("{:+.3}s", delta))
+                                                        .monospace()
+                                                        .strong()
+                                                        .color(color),
+                                                )
+                                                .on_hover_text(format!(
+                                                    "{:.2}% of community ref pace",
+                                                    pct
+                                                ));
+                                            } else {
+                                                ui.label(egui::RichText::new("-").color(TEXT_MUTED));
+                                            }
+                                        }
+                                        ColumnId::Theoretical => {
+                                            let text = rec
+                                                .theoretical_best()
+                                                .map(format_lap_time)
+                                                .unwrap_or_else(|| "-".to_string());
+                                            ui.label(
+                                                egui::RichText::new(text)
+                                                    .monospace()
+                                                    .strong()
+                                                    .color(ACCENT_PURPLE),
+                                            );
+                                        }
+                                        ColumnId::S1 => {
+                                            let is_purple = self.purple_overall_sectors
+                                                && is_best_match(rec.best_s1, overall.0);
+                                            let rt =
+                                                egui::RichText::new(format_sector(rec.best_s1))
+                                                    .monospace();
+                                            ui.label(if is_purple {
+                                                rt.strong().color(ACCENT_PURPLE)
+                                            } else {
+                                                rt
+                                            });
+                                        }
+                                        ColumnId::S2 => {
+                                            let is_purple = self.purple_overall_sectors
+                                                && is_best_match(rec.best_s2, overall.1);
+                                            let rt =
+                                                egui::RichText::new(format_sector(rec.best_s2))
+                                                    .monospace();
+                                            ui.label(if is_purple {
+                                                rt.strong().color(ACCENT_PURPLE)
+                                            } else {
+                                                rt
+                                            });
+                                        }
+                                        ColumnId::S3 => {
+                                            let is_purple = self.purple_overall_sectors
+                                                && is_best_match(rec.best_s3, overall.2);
+                                            let rt =
+                                                egui::RichText::new(format_sector(rec.best_s3))
+                                                    .monospace();
+                                            ui.label(if is_purple {
+                                                rt.strong().color(ACCENT_PURPLE)
+                                            } else {
+                                                rt
+                                            });
+                                        }
+                                        ColumnId::Session => {
+                                            let col = session_badge_color(&rec.session_type);
+                                            ui.label(
+                                                egui::RichText::new(&rec.session_type)
+                                                    .strong()
+                                                    .color(col),
+                                            );
+                                        }
+                                        ColumnId::Pos => {
+                                            let pos_str = format_position(
+                                                rec.best_position,
+                                                rec.best_class_position,
+                                            );
+                                            let rank =
+                                                rec.best_class_position.or(rec.best_position);
+                                            let pos_col = match rank {
+                                                Some(1) => ACCENT_AMBER,
+                                                Some(2) | Some(3) => ACCENT_GREEN,
+                                                Some(_) => INK,
+                                                None => TEXT_MUTED,
+                                            };
+                                            let lbl = ui.label(
+                                                egui::RichText::new(pos_str)
+                                                    .monospace()
+                                                    .strong()
+                                                    .color(pos_col),
+                                            );
+                                            let tip = format_race_history_tooltip(rec);
+                                            if !tip.is_empty() {
+                                                lbl.on_hover_text(tip);
+                                            }
+                                        }
+                                        ColumnId::Fuel => {
+                                            let fuel_str = format_fuel_cell(
+                                                &rec.session_type,
+                                                rec.fuel_start,
+                                                rec.fuel_end,
+                                            );
+                                            let fuel_col = if rec.fuel_start.is_none()
+                                                && rec.fuel_end.is_none()
+                                            {
+                                                TEXT_MUTED
+                                            } else if rec.session_type == "Race" {
+                                                match rec.fuel_end {
+                                                    Some(e) if e <= 0.05 => ACCENT_RED,
+                                                    _ => ACCENT_CYAN,
+                                                }
+                                            } else if rec.session_type == "Qualy" {
+                                                ACCENT_AMBER
+                                            } else {
+                                                TEXT_MUTED
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(fuel_str)
+                                                    .monospace()
+                                                    .strong()
+                                                    .color(fuel_col),
+                                            )
+                                            .on_hover_text(format_fuel_tooltip(rec));
+                                        }
+                                        ColumnId::Ve => {
+                                            let ve_str = format_ve_cell(
+                                                &rec.session_type,
+                                                rec.ve_start,
+                                                rec.ve_end,
+                                            );
+                                            let ve_col = if rec.ve_start.is_none()
+                                                && rec.ve_end.is_none()
+                                            {
+                                                TEXT_MUTED
+                                            } else if rec.session_type == "Race" {
+                                                match rec.ve_end {
+                                                    Some(e) if ve_to_percent(e) <= 5.0 => {
+                                                        ACCENT_RED
+                                                    }
+                                                    _ => ACCENT_PURPLE,
+                                                }
+                                            } else if rec.session_type == "Qualy" {
+                                                ACCENT_AMBER
+                                            } else {
+                                                TEXT_MUTED
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(ve_str)
+                                                    .monospace()
+                                                    .strong()
+                                                    .color(ve_col),
+                                            )
+                                            .on_hover_text(format_ve_tooltip(rec));
+                                        }
+                                        ColumnId::FuelRatio => {
+                                            let info = compute_fuel_ratio(
+                                                &rec.car_class,
+                                                rec.fuel_start,
+                                                rec.fuel_end,
+                                                rec.ve_start,
+                                                rec.ve_end,
+                                                rec.laps_completed,
+                                            );
+                                            let txt = format_fuel_ratio_cell(info.as_ref());
+                                            let col = match info {
+                                                Some(FuelRatioInfo::VeRatio { .. }) => ACCENT_GREEN,
+                                                Some(FuelRatioInfo::PerLap { .. }) => ACCENT_CYAN,
+                                                None => TEXT_MUTED,
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(txt)
+                                                    .monospace()
+                                                    .strong()
+                                                    .color(col),
+                                            )
+                                            .on_hover_text(format_fuel_ratio_tooltip(
+                                                info.as_ref(),
+                                                &rec.car_class,
+                                            ));
+                                        }
+                                        ColumnId::Source => {
+                                            let (label, col, tip) = if rec.is_community {
+                                                let tip_txt = if !rec.server_name.is_empty() {
+                                                    format!("Server: {}", rec.server_name)
+                                                } else if !is_my_driver(
+                                                    &rec.driver_name,
+                                                    &self.my_driver_name,
+                                                ) {
+                                                    format!(
+                                                        "Other human driver (not {})",
+                                                        self.my_driver_name.trim()
+                                                    )
+                                                } else {
+                                                    "Online / Community Session".to_string()
+                                                };
+                                                ("Community", ACCENT_CYAN, tip_txt)
+                                            } else {
+                                                (
+                                                    "Local",
+                                                    TEXT_MUTED,
+                                                    "Offline / Local Session".to_string(),
+                                                )
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(label).strong().color(col),
+                                            )
+                                            .on_hover_text(tip);
+                                        }
+                                        ColumnId::DateTime => {
+                                            ui.label(
+                                                egui::RichText::new(&rec.date)
+                                                    .monospace()
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        }
+                                        ColumnId::Runs => {
+                                            ui.label(rec.sessions_count.to_string());
+                                        }
+                                    });
+                                }
+                            });
+                        }
+                    });
+    }
+
+    fn page_folder(&mut self, ui: &mut egui::Ui) {
+        let look = self.look.clone();
+        let ctx = ui.ctx().clone();
+        heading(ui, &look, "Results folder", "Where the game saves your results, and which ones are yours.");
+        card(ui, &look, "Folder", |ui| {
+            let path = ui.add(egui::TextEdit::singleline(&mut self.results_dir).margin(egui::vec2(10.0, 6.0)).desired_width(f32::INFINITY));
+            if path.lost_focus() {
+                self.rescan(&ctx);
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Choose folder").clicked() {
+                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                        self.results_dir = folder.display().to_string();
+                        self.rescan(&ctx);
+                    }
+                }
+                if ui.button("Open folder").clicked() {
+                    open_folder(Path::new(&self.results_dir));
+                }
+            });
+            dim(ui, r"In the game's own folder it's UserData\Log\Results.");
+        });
+        card(ui, &look, "Your name in the game", |ui| {
+            let name = ui.add(egui::TextEdit::singleline(&mut self.my_driver_name).margin(egui::vec2(10.0, 6.0)).desired_width(320.0));
+            if name.changed() {
+                if let Ok(mut st) = self.live_shared.lock() {
+                    st.my_driver_name = self.my_driver_name.clone();
+                }
+                self.rebuild_records();
+            }
+            if name.lost_focus() {
+                self.save_config();
+            }
+            dim(ui, "Everybody else is marked as Community.");
+        });
+        card(ui, &look, "Only read the results of", |ui| {
+            let only = ui.add(egui::TextEdit::singleline(&mut self.driver_name).hint_text("Everybody").margin(egui::vec2(10.0, 6.0)).desired_width(320.0));
+            if only.lost_focus() {
+                self.rescan(&ctx);
+            }
+            dim(ui, "Leave it empty to see all the people you raced with.");
+        });
+    }
+
+    fn page_live(&mut self, ui: &mut egui::Ui, live: &(bool, String)) {
+        let look = self.look.clone();
+        heading(ui, &look, "Live capture", "Fuel and virtual energy of your online races.");
+        card(ui, &look, "", |ui| {
+            if switch(ui, &look, &mut self.live_capture_enabled, "Ask the game while you drive") {
+                self.live_enabled_flag.store(self.live_capture_enabled, Ordering::Relaxed);
+                self.save_config();
+            }
+            dim(ui, "Result files of online races don't say how much fuel you used. With this on, the app asks the game every 2 seconds while it runs, and adds it to your results. Nothing leaves this PC.");
+        });
+        card(ui, &look, "Right now", |ui| {
+            let text = match (self.live_capture_enabled, live.0) {
+                (false, _) => "Off",
+                (_, false) => "Waiting for the game",
+                _ => live.1.as_str(),
+            };
+            ui.label(text);
+        });
+    }
+
+    fn page_columns(&mut self, ui: &mut egui::Ui) {
+        let look = self.look.clone();
+        heading(ui, &look, "Columns", "What the tables show.");
+        card(ui, &look, "", |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Show all").clicked() {
+                    self.hidden_columns.clear();
+                    self.save_config();
+                }
+                if ui.button("Only what matters in a race").clicked() {
+                    self.hidden_columns = [ColumnId::RefTime, ColumnId::Theoretical, ColumnId::S1, ColumnId::S2, ColumnId::S3, ColumnId::Runs].into();
+                    self.save_config();
+                }
+            });
+            ui.add_space(4.0);
+            ui.columns(3, |cols| {
+                let choices: Vec<ColumnId> = ColumnId::ALL.iter().copied().filter(|&c| c != ColumnId::Track).collect();
+                let each = choices.len().div_ceil(3);
+                for (i, &id) in choices.iter().enumerate() {
+                    let mut on = !self.hidden_columns.contains(&id);
+                    if switch(&mut cols[i / each], &look, &mut on, id.label()) {
+                        if on {
+                            self.hidden_columns.remove(&id);
+                        } else {
+                            self.hidden_columns.insert(id);
+                        }
+                        self.save_config();
+                    }
+                }
+            });
+        });
+    }
+
+    fn page_settings(&mut self, ui: &mut egui::Ui) {
+        let before = self.look.clone();
+        let look = before.clone();
+        heading(ui, &look, "Settings", "For LCRacing LMU Result Tracker itself.");
+        card(ui, &look, "Colour", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (key, name, colour) in COLOURS {
+                    if choice(ui, &look, name, Some(colour), look.colour == key) {
+                        self.look.colour = key.into();
+                    }
+                }
+            });
+            dim(ui, "For the buttons, switches and the chosen page. The times in the table keep their own colours.");
+        });
+        card(ui, &look, "Text size", |ui| {
+            ui.horizontal(|ui| {
+                for (key, name, _) in TEXT_SIZES {
+                    if choice(ui, &look, name, None, look.text_size == key) {
+                        self.look.text_size = key.into();
+                    }
+                }
+            });
+        });
+        card(ui, &look, "Folders", |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Open results folder").clicked() {
+                    open_folder(Path::new(&self.results_dir));
+                }
+                if ui.button("Open settings folder").clicked() {
+                    open_folder(&config_dir());
+                }
+            });
+            dim(ui, "The names you gave drivers and the fuel from live capture are in the settings folder.");
+        });
+        card(ui, &look, &format!("LCRacing LMU Result Tracker v{}", version()), |ui| dim(ui, "Your choices are saved right away."));
+        if self.look != before {
+            self.look.apply(ui.ctx());
+            self.save_config();
+        }
+    }
 }
 
 impl eframe::App for LmuPbApp {
@@ -1515,646 +3188,33 @@ impl eframe::App for LmuPbApp {
             }
         }
 
-        let (combos_shown, unique_tracks_count, total_runs, avg_delta_str) = {
-            let filtered = self.filtered_records();
-            let combos = filtered.len();
-            let runs: u32 = filtered.iter().map(|r| r.sessions_count).sum();
-            let tracks_count = filtered
-                .iter()
-                .map(|r| r.track.as_str())
-                .collect::<HashSet<_>>()
-                .len();
-            let deltas: Vec<f64> = filtered.iter().filter_map(|r| r.ref_delta()).collect();
-            let avg_str = if deltas.is_empty() {
-                "-".to_string()
-            } else {
-                let avg = deltas.iter().sum::<f64>() / deltas.len() as f64;
-                format!("{:+.3}s", avg)
-            };
-            (combos, tracks_count, runs, avg_str)
-        };
-
-        let mut need_rebuild = false;
-
-        egui::TopBottomPanel::top("header_panel")
-            .frame(
-                egui::Frame::none()
-                    .fill(BG_PANEL)
-                    .inner_margin(egui::Margin::symmetric(16.0, 12.0))
-                    .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE)),
-            )
-            .show(ctx, |ui| {
-                // Row 1: Brand Title + Status Badge + Primary Actions
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("LC RACING")
-                            .size(18.0)
-                            .strong()
-                            .color(ACCENT_CYAN),
-                    );
-                    ui.label(
-                        egui::RichText::new("LMU RESULT TRACKER")
-                            .size(18.0)
-                            .strong()
-                            .color(egui::Color32::WHITE),
-                    );
-
-                    if self.watching {
-                        ui.add_space(8.0);
-                        egui::Frame::none()
-                            .fill(egui::Color32::from_rgb(20, 50, 35))
-                            .stroke(egui::Stroke::new(1.0_f32, ACCENT_GREEN))
-                            .rounding(egui::Rounding::same(12.0_f32))
-                            .inner_margin(egui::Margin::symmetric(8.0, 2.0))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new("● LIVE WATCH")
-                                        .size(11.0)
-                                        .strong()
-                                        .color(ACCENT_GREEN),
-                                );
-                            });
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Export CSV").clicked() {
-                            self.export_csv();
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("Scan Logs")
-                                        .strong()
-                                        .color(egui::Color32::BLACK),
-                                )
-                                .fill(ACCENT_CYAN),
-                            )
-                            .clicked()
-                        {
-                            self.save_config();
-                            self.scan_logs();
-                            self.start_watching(ctx.clone());
-                        }
-                    });
-                });
-
-                ui.add_space(10.0);
-
-                // Row 2: KPI Summary Strip
-                ui.horizontal(|ui| {
-                    render_kpi_card(
-                        ui,
-                        "ROWS SHOWN",
-                        &combos_shown.to_string(),
-                        egui::Color32::WHITE,
-                    );
-                    render_kpi_card(ui, "TRACKS", &unique_tracks_count.to_string(), ACCENT_CYAN);
-                    render_kpi_card(ui, "TOTAL RUNS", &total_runs.to_string(), ACCENT_GREEN);
-                    render_kpi_card(ui, "AVG VS REF", &avg_delta_str, ACCENT_AMBER);
-                });
-
-                ui.add_space(10.0);
-
-                // Row 3: Folder & Driver Scan Filter
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Folder:").color(TEXT_MUTED));
-                    let dir_resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.results_dir).desired_width(380.0),
-                    );
-                    if dir_resp.lost_focus() {
-                        self.save_config();
-                    }
-                    if ui.button("Browse").clicked() {
-                        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                            self.results_dir = folder.display().to_string();
-                            self.save_config();
-                            self.scan_logs();
-                            self.start_watching(ctx.clone());
-                        }
-                    }
-
-                    ui.add_space(8.0);
-                    ui.label(egui::RichText::new("My Name:").color(TEXT_MUTED));
-                    let my_resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.my_driver_name)
-                            .hint_text("e.g. Luis Clement (others = Community)")
-                            .desired_width(165.0),
-                    );
-                    if my_resp.changed() {
-                        need_rebuild = true;
-                    }
-                    if my_resp.lost_focus() {
-                        self.save_config();
-                    }
-
-                    ui.add_space(8.0);
-                    ui.label(egui::RichText::new("Scan Filter:").color(TEXT_MUTED));
-                    let driver_resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.driver_name)
-                            .hint_text("Blank = all human drivers")
-                            .desired_width(165.0),
-                    );
-                    if driver_resp.lost_focus() {
-                        self.save_config();
-                    }
-                });
-
-                ui.add_space(6.0);
-
-                // Row 4: Track, Session, Class & Search Filters
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Track:").color(TEXT_MUTED));
-                    egui::ComboBox::from_id_salt("track_filter")
-                        .width(185.0)
-                        .selected_text(&self.track_filter)
-                        .show_ui(ui, |ui| {
-                            for t in &self.tracks {
-                                ui.selectable_value(&mut self.track_filter, t.clone(), t);
-                            }
-                        });
-
-                    ui.label(egui::RichText::new("Session:").color(TEXT_MUTED));
-                    let prev_session = self.session_filter.clone();
-                    egui::ComboBox::from_id_salt("session_filter")
-                        .width(145.0)
-                        .selected_text(&self.session_filter)
-                        .show_ui(ui, |ui| {
-                            for s in [
-                                "All Sessions",
-                                "Training / Practice",
-                                "Qualy",
-                                "Race",
-                                "Warmup",
-                            ] {
-                                ui.selectable_value(&mut self.session_filter, s.to_string(), s);
-                            }
-                        });
-                    if self.session_filter != prev_session {
-                        need_rebuild = true;
-                    }
-
-                    ui.label(egui::RichText::new("Source:").color(TEXT_MUTED));
-                    let prev_source = self.source_filter.clone();
-                    egui::ComboBox::from_id_salt("source_filter")
-                        .width(115.0)
-                        .selected_text(&self.source_filter)
-                        .show_ui(ui, |ui| {
-                            for src in ["All Sources", "Community", "Local"] {
-                                ui.selectable_value(&mut self.source_filter, src.to_string(), src);
-                            }
-                        });
-                    if self.source_filter != prev_source {
-                        need_rebuild = true;
-                    }
-
-                    ui.label(egui::RichText::new("Class:").color(TEXT_MUTED));
-                    egui::ComboBox::from_id_salt("class_filter")
-                        .width(90.0)
-                        .selected_text(&self.class_filter)
-                        .show_ui(ui, |ui| {
-                            for c in &self.classes {
-                                ui.selectable_value(&mut self.class_filter, c.clone(), c);
-                            }
-                        });
-
-                    ui.label(egui::RichText::new("Driver:").color(TEXT_MUTED));
-                    egui::ComboBox::from_id_salt("driver_filter")
-                        .width(150.0)
-                        .selected_text(&self.driver_filter)
-                        .show_ui(ui, |ui| {
-                            for d in &self.drivers {
-                                ui.selectable_value(&mut self.driver_filter, d.clone(), d);
-                            }
-                        });
-
-                    ui.label(egui::RichText::new("Search:").color(TEXT_MUTED));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.search_filter)
-                            .hint_text("Track, car, driver...")
-                            .desired_width(155.0),
-                    );
-                });
-
-                ui.add_space(4.0);
-
-                // Row 5: View Mode & Toggles
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("View:").color(TEXT_MUTED));
-                    let pb_selected = !self.show_all_sessions;
-                    if ui
-                        .selectable_label(
-                            pb_selected,
-                            egui::RichText::new("Personal Bests").strong(),
-                        )
-                        .clicked()
-                        && self.show_all_sessions
-                    {
-                        self.show_all_sessions = false;
-                        need_rebuild = true;
-                        self.save_config();
-                    }
-                    if ui
-                        .selectable_label(
-                            self.show_all_sessions,
-                            egui::RichText::new("All Sessions (History)").strong(),
-                        )
-                        .clicked()
-                        && !self.show_all_sessions
-                    {
-                        self.show_all_sessions = true;
-                        need_rebuild = true;
-                        self.save_config();
-                    }
-
-                    ui.separator();
-
-                    ui.add_enabled_ui(!self.show_all_sessions, |ui| {
-                        let split_resp = ui.checkbox(
-                            &mut self.split_by_session,
-                            egui::RichText::new(
-                                "Split by Session (Training / Practice / Qualy / Race)",
-                            )
-                            .color(ACCENT_CYAN),
-                        );
-                        if split_resp.changed() {
-                            need_rebuild = true;
-                            self.save_config();
-                        }
-                    });
-
-                    ui.add_space(12.0);
-                    let toggle_resp = ui.checkbox(
-                        &mut self.purple_overall_sectors,
-                        egui::RichText::new("Purple Overall Track Sectors").color(ACCENT_PURPLE),
-                    );
-                    if toggle_resp.changed() {
-                        self.save_config();
-                    }
-                });
-
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new(&self.status).size(11.5).color(TEXT_MUTED));
-            });
-
-        if need_rebuild {
+        let (live, live_dirty) = self
+            .live_shared
+            .lock()
+            .map(|mut st| ((st.connected, st.status_text.clone()), std::mem::take(&mut st.dirty_resources)))
+            .unwrap_or_default();
+        if live_dirty {
             self.rebuild_records();
         }
 
-        let mut clicked_sort: Option<SortColumn> = None;
-        let mut edited_driver: Option<(String, String)> = None;
-
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::none()
-                    .fill(BG_APP)
-                    .inner_margin(egui::Margin::symmetric(14.0, 10.0)),
-            )
-            .show(ctx, |ui| {
-                let filtered = self.filtered_records();
-                TableBuilder::new(ui)
-                    .striped(true)
-                    .resizable(true)
-                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                    .column(Column::initial(165.0).at_least(95.0)) // Track
-                    .column(Column::initial(155.0).at_least(95.0)) // Car
-                    .column(Column::initial(68.0))                 // Class
-                    .column(Column::initial(125.0).at_least(90.0)) // Driver (Editable)
-                    .column(Column::initial(82.0))                 // Best Lap
-                    .column(Column::initial(78.0))                 // Ref Time
-                    .column(Column::initial(80.0))                 // vs Ref
-                    .column(Column::initial(82.0))                 // Theoretical
-                    .column(Column::initial(62.0))                 // Best S1
-                    .column(Column::initial(62.0))                 // Best S2
-                    .column(Column::initial(62.0))                 // Best S3
-                    .column(Column::initial(72.0))                 // Session
-                    .column(Column::initial(74.0))                 // Pos
-                    .column(Column::initial(88.0))                 // Fuel
-                    .column(Column::initial(86.0))                 // Source
-                    .column(Column::initial(126.0))                // Date / Time
-                    .column(Column::remainder())                   // Runs
-                    .header(26.0, |mut header| {
-                        header.col(|ui| {
-                            let lbl = sort_header_label(
-                                "Track",
-                                self.sort_col == SortColumn::Track,
-                                self.sort_asc,
-                            );
-                            if ui.button(egui::RichText::new(lbl).strong()).clicked() {
-                                clicked_sort = Some(SortColumn::Track);
-                            }
-                        });
-                        header.col(|ui| { ui.strong("Car"); });
-                        header.col(|ui| { ui.strong("Class"); });
-                        header.col(|ui| {
-                            let lbl = sort_header_label(
-                                "Driver ✎",
-                                self.sort_col == SortColumn::Driver,
-                                self.sort_asc,
-                            );
-                            if ui.button(egui::RichText::new(lbl).strong()).clicked() {
-                                clicked_sort = Some(SortColumn::Driver);
-                            }
-                        });
-                        header.col(|ui| {
-                            let lbl = sort_header_label(
-                                "Best Lap",
-                                self.sort_col == SortColumn::BestLap,
-                                self.sort_asc,
-                            );
-                            if ui.button(egui::RichText::new(lbl).strong()).clicked() {
-                                clicked_sort = Some(SortColumn::BestLap);
-                            }
-                        });
-                        header.col(|ui| { ui.strong("Ref Time"); });
-                        header.col(|ui| {
-                            let lbl = sort_header_label(
-                                "vs Ref",
-                                self.sort_col == SortColumn::Delta,
-                                self.sort_asc,
-                            );
-                            if ui.button(egui::RichText::new(lbl).strong()).clicked() {
-                                clicked_sort = Some(SortColumn::Delta);
-                            }
-                        });
-                        header.col(|ui| { ui.strong("Theoretical"); });
-                        header.col(|ui| { ui.strong("Best S1"); });
-                        header.col(|ui| { ui.strong("Best S2"); });
-                        header.col(|ui| { ui.strong("Best S3"); });
-                        header.col(|ui| { ui.strong("Session"); });
-                        header.col(|ui| {
-                            let lbl = sort_header_label(
-                                "Pos",
-                                self.sort_col == SortColumn::Pos,
-                                self.sort_asc,
-                            );
-                            if ui.button(egui::RichText::new(lbl).strong()).clicked() {
-                                clicked_sort = Some(SortColumn::Pos);
-                            }
-                        });
-                        header.col(|ui| {
-                            ui.strong("Fuel")
-                                .on_hover_text("Qualy: Start fuel | Race: Start → End fuel (% of tank)");
-                        });
-                        header.col(|ui| {
-                            let lbl = sort_header_label(
-                                "Source",
-                                self.sort_col == SortColumn::Source,
-                                self.sort_asc,
-                            );
-                            if ui.button(egui::RichText::new(lbl).strong()).clicked() {
-                                clicked_sort = Some(SortColumn::Source);
-                            }
-                        });
-                        header.col(|ui| {
-                            let lbl = sort_header_label(
-                                "Date / Time",
-                                self.sort_col == SortColumn::Date,
-                                self.sort_asc,
-                            );
-                            if ui.button(egui::RichText::new(lbl).strong()).clicked() {
-                                clicked_sort = Some(SortColumn::Date);
-                            }
-                        });
-                        header.col(|ui| { ui.strong("Runs"); });
-                    })
-                    .body(|mut body| {
-                        for rec in &filtered {
-                            let overall = self
-                                .track_overall_sectors
-                                .get(&rec.track)
-                                .copied()
-                                .unwrap_or((None, None, None));
-
-                            body.row(26.0, |mut row| {
-                                row.col(|ui| {
-                                    ui.label(egui::RichText::new(&rec.track).strong());
-                                });
-                                row.col(|ui| {
-                                    ui.label(&rec.car);
-                                });
-                                row.col(|ui| {
-                                    let col = class_badge_color(&rec.car_class);
-                                    ui.label(egui::RichText::new(&rec.car_class).strong().color(col));
-                                });
-                                // Editable Driver cell
-                                row.col(|ui| {
-                                    let mut drv = self
-                                        .driver_overrides
-                                        .get(&rec.row_key)
-                                        .cloned()
-                                        .unwrap_or_else(|| rec.driver_name.clone());
-                                    let resp = ui.add(
-                                        egui::TextEdit::singleline(&mut drv)
-                                            .desired_width(115.0)
-                                            .hint_text("Assign driver..."),
-                                    );
-                                    if resp.changed() {
-                                        edited_driver = Some((rec.row_key.clone(), drv));
-                                    }
-                                });
-                                row.col(|ui| {
-                                    match rec.best_lap_sec {
-                                        Some(sec) => {
-                                            ui.label(
-                                                egui::RichText::new(format_lap_time(sec))
-                                                    .monospace()
-                                                    .strong()
-                                                    .color(ACCENT_GREEN),
-                                            );
-                                        }
-                                        None => {
-                                            ui.label(
-                                                egui::RichText::new("-")
-                                                    .monospace()
-                                                    .color(TEXT_MUTED),
-                                            )
-                                            .on_hover_text("No valid lap time recorded (e.g. DNF / cut laps)");
-                                        }
-                                    }
-                                });
-                                row.col(|ui| {
-                                    let text = rec
-                                        .ref_time()
-                                        .map(format_lap_time)
-                                        .unwrap_or_else(|| "-".to_string());
-                                    ui.label(
-                                        egui::RichText::new(text).monospace().color(TEXT_MUTED),
-                                    );
-                                });
-                                row.col(|ui| {
-                                    if let (Some(lap), Some(ref_t), Some(delta)) =
-                                        (rec.best_lap_sec, rec.ref_time(), rec.ref_delta())
-                                    {
-                                        let pct = (lap / ref_t) * 100.0;
-                                        let color = if delta <= 0.0 {
-                                            ACCENT_PURPLE
-                                        } else if pct <= 101.5 {
-                                            ACCENT_GREEN
-                                        } else if pct <= 103.5 {
-                                            ACCENT_AMBER
-                                        } else {
-                                            ACCENT_RED
-                                        };
-                                        ui.label(
-                                            egui::RichText::new(format!("{:+.3}s", delta))
-                                                .monospace()
-                                                .strong()
-                                                .color(color),
-                                        )
-                                        .on_hover_text(format!("{:.2}% of community ref pace", pct));
-                                    } else {
-                                        ui.label(egui::RichText::new("-").color(TEXT_MUTED));
-                                    }
-                                });
-                                row.col(|ui| {
-                                    let text = rec
-                                        .theoretical_best()
-                                        .map(format_lap_time)
-                                        .unwrap_or_else(|| "-".to_string());
-                                    ui.label(
-                                        egui::RichText::new(text)
-                                            .monospace()
-                                            .strong()
-                                            .color(ACCENT_PURPLE),
-                                    );
-                                });
-                                // S1
-                                row.col(|ui| {
-                                    let is_purple = self.purple_overall_sectors
-                                        && is_best_match(rec.best_s1, overall.0);
-                                    let rt = egui::RichText::new(format_sector(rec.best_s1))
-                                        .monospace();
-                                    ui.label(if is_purple {
-                                        rt.strong().color(ACCENT_PURPLE)
-                                    } else {
-                                        rt
-                                    });
-                                });
-                                // S2
-                                row.col(|ui| {
-                                    let is_purple = self.purple_overall_sectors
-                                        && is_best_match(rec.best_s2, overall.1);
-                                    let rt = egui::RichText::new(format_sector(rec.best_s2))
-                                        .monospace();
-                                    ui.label(if is_purple {
-                                        rt.strong().color(ACCENT_PURPLE)
-                                    } else {
-                                        rt
-                                    });
-                                });
-                                // S3
-                                row.col(|ui| {
-                                    let is_purple = self.purple_overall_sectors
-                                        && is_best_match(rec.best_s3, overall.2);
-                                    let rt = egui::RichText::new(format_sector(rec.best_s3))
-                                        .monospace();
-                                    ui.label(if is_purple {
-                                        rt.strong().color(ACCENT_PURPLE)
-                                    } else {
-                                        rt
-                                    });
-                                });
-                                row.col(|ui| {
-                                    let col = session_badge_color(&rec.session_type);
-                                    ui.label(
-                                        egui::RichText::new(&rec.session_type).strong().color(col),
-                                    );
-                                });
-                                row.col(|ui| {
-                                    let pos_str =
-                                        format_position(rec.best_position, rec.best_class_position);
-                                    let rank = rec.best_class_position.or(rec.best_position);
-                                    let pos_col = match rank {
-                                        Some(1) => ACCENT_AMBER,
-                                        Some(2) | Some(3) => ACCENT_GREEN,
-                                        Some(_) => egui::Color32::WHITE,
-                                        None => TEXT_MUTED,
-                                    };
-                                    let lbl = ui.label(
-                                        egui::RichText::new(pos_str)
-                                            .monospace()
-                                            .strong()
-                                            .color(pos_col),
-                                    );
-                                    let tip = format_race_history_tooltip(rec);
-                                    if !tip.is_empty() {
-                                        lbl.on_hover_text(tip);
-                                    }
-                                });
-                                row.col(|ui| {
-                                    let fuel_str = format_fuel_cell(
-                                        &rec.session_type,
-                                        rec.fuel_start,
-                                        rec.fuel_end,
-                                    );
-                                    let fuel_col = if rec.fuel_start.is_none() && rec.fuel_end.is_none() {
-                                        TEXT_MUTED
-                                    } else if rec.session_type == "Race" {
-                                        match rec.fuel_end {
-                                            Some(e) if e <= 0.05 => ACCENT_RED,
-                                            _ => ACCENT_CYAN,
-                                        }
-                                    } else if rec.session_type == "Qualy" {
-                                        ACCENT_AMBER
-                                    } else {
-                                        TEXT_MUTED
-                                    };
-                                    ui.label(
-                                        egui::RichText::new(fuel_str)
-                                            .monospace()
-                                            .strong()
-                                            .color(fuel_col),
-                                    )
-                                    .on_hover_text(format_fuel_tooltip(rec));
-                                });
-                                row.col(|ui| {
-                                    let (label, col, tip) = if rec.is_community {
-                                        let tip_txt = if !rec.server_name.is_empty() {
-                                            format!("Server: {}", rec.server_name)
-                                        } else if !is_my_driver(
-                                            &rec.driver_name,
-                                            &self.my_driver_name,
-                                        ) {
-                                            format!(
-                                                "Other human driver (not {})",
-                                                self.my_driver_name.trim()
-                                            )
-                                        } else {
-                                            "Online / Community Session".to_string()
-                                        };
-                                        ("Community", ACCENT_CYAN, tip_txt)
-                                    } else {
-                                        ("Local", TEXT_MUTED, "Offline / Local Session".to_string())
-                                    };
-                                    ui.label(egui::RichText::new(label).strong().color(col))
-                                        .on_hover_text(tip);
-                                });
-                                row.col(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(&rec.date).monospace().color(TEXT_MUTED),
-                                    );
-                                });
-                                row.col(|ui| {
-                                    ui.label(rec.sessions_count.to_string());
-                                });
-                            });
-                        }
-                    });
-            });
-
-        if let Some((key, new_driver)) = edited_driver {
-            if new_driver.trim().is_empty() {
-                self.driver_overrides.remove(&key);
-            } else {
-                self.driver_overrides.insert(key, new_driver);
+        self.top(ctx, &live);
+        self.bottom(ctx);
+        self.menu(ctx);
+        let margin = egui::Margin { left: 16.0, right: 18.0, top: 0.0, bottom: 0.0 };
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(BG).inner_margin(margin)).show(ctx, |ui| {
+            if matches!(self.page, Page::Bests | Page::Sessions) {
+                return self.page_results(ui);
             }
-            self.save_driver_overrides();
-            self.refresh_driver_options(false);
-        }
-
-        if let Some(col) = clicked_sort {
-            self.toggle_sort(col);
-        }
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.set_max_width(900.0);
+                match self.page {
+                    Page::Folder => self.page_folder(ui),
+                    Page::Live => self.page_live(ui, &live),
+                    Page::Columns => self.page_columns(ui),
+                    _ => self.page_settings(ui),
+                }
+            });
+        });
     }
 }
 
@@ -2169,12 +3229,13 @@ fn load_app_icon() -> egui::IconData {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1710.0, 700.0])
+            .with_inner_size([1600.0, 900.0])
+            .with_min_inner_size([900.0, 560.0])
             .with_icon(std::sync::Arc::new(load_app_icon())),
         ..Default::default()
     };
     eframe::run_native(
-        "LC Racing - LMU Result Tracker",
+        "LCRacing LMU Result Tracker",
         options,
         Box::new(|cc| Ok(Box::new(LmuPbApp::new(cc.egui_ctx.clone())))),
     )
@@ -2226,7 +3287,10 @@ mod tests {
     #[test]
     fn test_config_and_overrides_roundtrip() {
         let tmp_cfg = env::temp_dir().join("lmu_pb_test_config_v4.txt");
-        save_config_to(&tmp_cfg, r"I:\LMU\Results", "", "Luis Clement", true, true, true);
+        let mut hidden = HashSet::new();
+        hidden.insert(ColumnId::RefTime);
+        hidden.insert(ColumnId::S1);
+        save_config_to(&tmp_cfg, r"I:\LMU\Results", "", "Luis Clement", true, true, true, true, &hidden, &Look { colour: "green".into(), text_size: "large".into() });
         let loaded = load_config_from(&tmp_cfg);
         let _ = fs::remove_file(&tmp_cfg);
         assert_eq!(loaded.results_dir.as_deref(), Some(r"I:\LMU\Results"));
@@ -2234,6 +3298,8 @@ mod tests {
         assert_eq!(loaded.my_driver_name.as_deref(), Some("Luis Clement"));
         assert_eq!(loaded.purple_overall_sectors, Some(true));
         assert_eq!(loaded.split_by_session, Some(true));
+        assert_eq!(loaded.colour.as_deref(), Some("green"));
+        assert_eq!(loaded.text_size.as_deref(), Some("large"));
 
         let tmp_ov = env::temp_dir().join("lmu_pb_test_overrides_v4.txt");
         let mut map = HashMap::new();
@@ -2271,6 +3337,9 @@ mod tests {
                 race_finishes: Vec::new(),
                 fuel_start: None,
                 fuel_end: None,
+                ve_start: None,
+                ve_end: None,
+                laps_completed: 5,
                 date: "2026-12-23 18:45".to_string(),
                 sessions_count: 1,
             },
@@ -2292,6 +3361,9 @@ mod tests {
                 race_finishes: Vec::new(),
                 fuel_start: None,
                 fuel_end: None,
+                ve_start: None,
+                ve_end: None,
+                laps_completed: 5,
                 date: "2026-12-23 19:10".to_string(),
                 sessions_count: 1,
             },
@@ -2400,5 +3472,86 @@ mod tests {
         let r = parse_xml_str(race_xml, "2026_12_26_10_30_00-01R1.xml", "luis clement");
         assert_eq!(r.len(), 1);
         assert_eq!(format_fuel_cell(&r[0].session_type, r[0].fuel_start, r[0].fuel_end), "62%→8%");
+    }
+
+    #[test]
+    fn test_ve_parsing_hypercar_and_lmgt3() {
+        let hyp_race_xml = r#"<rFactorXML><RaceResults>
+            <TrackCourse>Circuit de Spa-Francorchamps</TrackCourse>
+            <Race>
+              <Driver>
+                <Name>Luis Clement</Name>
+                <CarType>Ferrari 499P</CarType>
+                <CarClass>Hypercar</CarClass>
+                <isPlayer>1</isPlayer>
+                <Position>2</Position>
+                <Lap num="1" fuel="0.720" fuelUsed="0.050" ve="0.930" veUsed="0.070" s1="40.0" s2="50.0" s3="33.0">123.000</Lap>
+                <Lap num="12" fuel="0.140" fuelUsed="0.048" ve="0.040" veUsed="0.068" s1="39.8" s2="49.5" s3="32.7">122.000</Lap>
+              </Driver>
+            </Race>
+        </RaceResults></rFactorXML>"#;
+
+        let hr = parse_xml_str(hyp_race_xml, "2026_12_26_11_00_00-01R1.xml", "luis clement");
+        assert_eq!(hr.len(), 1);
+        assert_eq!(format_fuel_cell(&hr[0].session_type, hr[0].fuel_start, hr[0].fuel_end), "77%→14%");
+        assert_eq!(format_ve_cell(&hr[0].session_type, hr[0].ve_start, hr[0].ve_end), "100%→4%");
+
+        let gt3_qualy_xml = r#"<rFactorXML><RaceResults>
+            <TrackCourse>Autodromo Nazionale Monza</TrackCourse>
+            <Qualify>
+              <Driver>
+                <Name>Luis Clement</Name>
+                <CarType>McLaren 720S LMGT3 Evo</CarType>
+                <CarClass>LMGT3</CarClass>
+                <isPlayer>1</isPlayer>
+                <Lap num="1" fuel="0.150" fuelUsed="0.020" ve="0.880" veUsed="0.040" s1="38.0" s2="39.0" s3="38.5">115.500</Lap>
+              </Driver>
+            </Qualify>
+        </RaceResults></rFactorXML>"#;
+
+        let gq = parse_xml_str(gt3_qualy_xml, "2026_12_26_11_15_00-01Q1.xml", "luis clement");
+        assert_eq!(gq.len(), 1);
+        assert_eq!(format_ve_cell(&gq[0].session_type, gq[0].ve_start, gq[0].ve_end), "92%");
+
+        let lmp2_xml = r#"<rFactorXML><RaceResults>
+            <TrackCourse>Autodromo Nazionale Monza</TrackCourse>
+            <Race>
+              <Driver>
+                <Name>Luis Clement</Name>
+                <CarType>Oreca 07 Gibson</CarType>
+                <CarClass>LMP2</CarClass>
+                <isPlayer>1</isPlayer>
+                <Position>3</Position>
+                <Lap num="1" fuel="0.600" fuelUsed="0.040" ve="0.000" veUsed="0.000" s1="35.0" s2="36.0" s3="35.0">106.000</Lap>
+              </Driver>
+            </Race>
+        </RaceResults></rFactorXML>"#;
+
+        let lp = parse_xml_str(lmp2_xml, "2026_12_26_11_30_00-01R1.xml", "luis clement");
+        assert_eq!(lp.len(), 1);
+        assert_eq!(lp[0].ve_start, None);
+        assert_eq!(format_ve_cell(&lp[0].session_type, lp[0].ve_start, lp[0].ve_end), "-");
+    }
+
+    #[test]
+    fn test_ideal_fuel_ratio_and_rest_snapshot() {
+        // Algarve GT3 example: Fuel 78% -> 67% (11% used), VE 100% -> 88% (12% used)
+        // Measured ratio = 11 / 12 = 0.9167, +2% safety = 0.935 -> "0.94"
+        let info = compute_fuel_ratio("GT3", Some(0.78), Some(0.67), Some(1.00), Some(0.88), 8);
+        assert_eq!(format_fuel_ratio_cell(info.as_ref()), "0.94");
+
+        // Non-VE GTE example: Fuel 71% -> 63% over 4 laps = 2.0%/L
+        let gte_info = compute_fuel_ratio("GTE", Some(0.71), Some(0.63), None, None, 4);
+        assert_eq!(format_fuel_ratio_cell(gte_info.as_ref()), "2.0%/L");
+
+        // REST API JSON parsing test
+        let sess_json = r#"{"trackName":"Autodromo Nazionale Monza","session":"RACE","inRealtime":true}"#;
+        let stand_json = r#"[{"driverName":"Other Driver","player":false,"carClass":"GT3","fuelFraction":0.50,"veFraction":0.50},{"driverName":"Luis Clement","player":true,"carClass":"GT3","fuelFraction":0.64,"veFraction":0.82}]"#;
+        let sample = parse_lmu_rest_snapshot(sess_json, stand_json, "Luis Clement").unwrap();
+        assert_eq!(sample.track, "Autodromo Nazionale Monza");
+        assert_eq!(sample.session_type, "Race");
+        assert_eq!(sample.driver_name, "Luis Clement");
+        assert!((sample.fuel.unwrap() - 0.64).abs() < 1e-6);
+        assert!((sample.ve.unwrap() - 0.82).abs() < 1e-6);
     }
 }

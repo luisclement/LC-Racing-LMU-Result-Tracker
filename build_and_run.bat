@@ -17,5 +17,5 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo Launching LC Racing - LMU Result Tracker...
+echo Launching LCRacing LMU Result Tracker...
 start "" "target\release\lmu-pb.exe"
